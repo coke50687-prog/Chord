@@ -1,0 +1,10 @@
+{
+  "replace": false,
+  "values": [
+    "chord:bit_funnel",
+    "chord:metronome",
+    "chord:tesla_coil",
+    "chord:expanding_ring",
+    "chord:crescent_blade"
+  ]
+}

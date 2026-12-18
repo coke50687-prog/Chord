@@ -1,0 +1,17 @@
+.gradle/
+build/
+run/
+out/
+*.log
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local promo studio scripts & internal brainstorming notes
+promo/
+IDEAS_POOL.md
+IDEAS_v020.md

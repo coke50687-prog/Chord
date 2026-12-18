@@ -1,0 +1,10 @@
+{
+  "replace": false,
+  "values": [
+    "chord:refracting_prism",
+    "chord:frost_cluster",
+    "chord:burst_orb",
+    "chord:cyclone_disc",
+    "chord:cross_beam"
+  ]
+}

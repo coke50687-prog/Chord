@@ -1,0 +1,26 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " S ",
+    "DMD",
+    " B "
+  ],
+  "key": {
+    "S": {
+      "item": "minecraft:wheat_seeds"
+    },
+    "D": {
+      "item": "minecraft:dandelion"
+    },
+    "M": {
+      "item": "minecraft:bone_meal"
+    },
+    "B": {
+      "item": "minecraft:oak_sapling"
+    }
+  },
+  "result": {
+    "item": "chord:dandelion_spore",
+    "count": 1
+  }
+}

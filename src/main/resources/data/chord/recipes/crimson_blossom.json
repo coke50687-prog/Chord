@@ -1,0 +1,26 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " C ",
+    "SAS",
+    " B "
+  ],
+  "key": {
+    "C": {
+      "item": "minecraft:crimson_fungus"
+    },
+    "S": {
+      "item": "minecraft:sweet_berries"
+    },
+    "A": {
+      "item": "minecraft:amethyst_shard"
+    },
+    "B": {
+      "item": "minecraft:bone_meal"
+    }
+  },
+  "result": {
+    "item": "chord:crimson_blossom",
+    "count": 1
+  }
+}
