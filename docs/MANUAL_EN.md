@@ -102,3 +102,43 @@ On first launch, Forge generates two native TOML files in `.minecraft/config/`:
 - **Item Tags**: `#chord:relics` and `#chord:domain/{celestial,botanic,elemental,mecha,xia,radiant}` for KubeJS / CraftTweaker / FTB Quests integration.
 - **Entity Immunity Tag**: `#chord:seal_immune` (defaults to Ender Dragon, Wither, Warden, Elder Guardian) downgrades Seal Talisman bind to short Weakness.
 - Run `/chord slots <1~12>` (or Curios' `/curios set chord <player> <count>`), or override `data/chord/curios/slots/chord.json` (`"size"`) via datapack.
+
+---
+
+## What's New in v1.0.0
+
+- **64 Relics across 7 Domains + 1 Main-Hand Mechanism Weapon**: Adds the **Abyssal** domain, tiered `#blade` flagships (including **Verdant Terra Edge**, **Headless Knight Blade**, **Festive Blade**, **Starfall Wrath**, **Meow Prism**, and **Zenith Chorus**), persistent companion relics (**Master's Yoyo Glove**, **Lunar Chakram**, **Prism Ribbon**), and the standalone main-hand **Star Chain Flail** (`chord:star_chain_flail`).
+- **Unified 3D Aim Policy & Spatial Launch Anchors**: Ranged waves follow `FULL_3D` pitch/yaw, melee arcs follow `PITCH_CLAMPED` (±50°), and chained relays inherit accurate three-state `ChainAnchor` origins (`EMITTER_PATH` / `IMPACT_POINT` / `TARGET_SELF`).
+- **Proxy Summon & Rope-Physics Flail**:
+  - **Prism Ribbon** in slot 1 deploys a persistent soaring aurora ribbon that takes over chain triggering while your melee/flail hits place a top-rendered priority mark (+20% ribbon damage); in back slots it performs a sleek fade-in pierce with damped glide fade-out.
+  - **Star Chain Flail** right-clicks to cast/recall with 12-block unilateral rope physics (ground collision, drag step-up, pit-hanging pendulum swing, and taut tension waves), pulsing your entire Chord chain from the spinning flail head.
+- **10 Original Watertight Low-Poly `.obj` FX Meshes**: Zero Mixin, zero shader dependency.
+
+---
+
+## Grave Pact Modded Mob & Whitelist / Blacklist Datapack Guide
+
+By default, **Grave Pact (`chord:grave_pact`)** only raises safe vanilla-compatible mobs. To allow modded entities or fine-tune which mobs can be raised in your modpack:
+
+### 1. Enable Modded Mobs in Config
+Open `config/chord-common.toml` and set:
+```toml
+gravePactAllowModMobs = true
+```
+
+### 2. Customize Entity Type Tags via Datapack
+Create or override these entity type tags in your datapack:
+- **Whitelist**: `data/chord/tags/entity_types/revenant_whitelist.json`
+- **Blacklist** (takes precedence over both the whitelist and `gravePactAllowModMobs`): `data/chord/tags/entity_types/revenant_blacklist.json`
+
+Example (`revenant_whitelist.json`):
+```json
+{
+  "replace": false,
+  "values": [
+    { "id": "twilightforest:skeleton_druid", "required": false },
+    { "id": "cataclysm:draugr", "required": false }
+  ]
+}
+```
+> Always mark optional cross-mod IDs with `"required": false` so the datapack loads cleanly even if a listed mod is absent.

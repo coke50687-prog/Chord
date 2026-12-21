@@ -1,0 +1,41 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "TSM",
+    "HZQ",
+    "NDG"
+  ],
+  "key": {
+    "T": {
+      "item": "chord:terra_blade"
+    },
+    "S": {
+      "item": "chord:star_wrath"
+    },
+    "M": {
+      "item": "chord:meow_prism"
+    },
+    "H": {
+      "item": "chord:horseman_blade"
+    },
+    "Z": {
+      "item": "chord:nectar_sting"
+    },
+    "Q": {
+      "item": "minecraft:nether_star"
+    },
+    "N": {
+      "item": "minecraft:gold_block"
+    },
+    "D": {
+      "item": "minecraft:diamond_block"
+    },
+    "G": {
+      "item": "minecraft:amethyst_block"
+    }
+  },
+  "result": {
+    "item": "chord:zenith_chorus",
+    "count": 1
+  }
+}

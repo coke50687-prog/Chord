@@ -29,6 +29,20 @@ public final class ChordTooltipHandler {
                 .append(Component.translatable(type.domain().translationKey())).append(" · ")
                 .append(Component.translatable(type.branchTranslationKey()))
                 .withStyle(Style.EMPTY.withColor(type.domain().primaryColor())));
+        if (type.isDomainKeystone()) {
+            lines.add(Component.translatable("chord.tooltip.keystone").withStyle(Style.EMPTY.withColor(0xFF596C).withBold(true)));
+            lines.add(Component.translatable("chord.tooltip.unarmed").withStyle(Style.EMPTY.withColor(0xFFB7BC)));
+        } else if (type.isBlade()) {
+            var blade = Component.translatable("chord.tooltip.blade");
+            if (type.isAirSwingStarter()) blade.append(Component.translatable("chord.tooltip.air_swing"));
+            lines.add(blade.withStyle(Style.EMPTY.withColor(0xFAD59F)));
+        }
+        if (type.isAnimal()) {
+            lines.add(Component.translatable("chord.tooltip.animal").withStyle(Style.EMPTY.withColor(0xFFCE78)));
+        }
+        if (type.isDesert()) {
+            lines.add(Component.translatable("chord.tooltip.desert").withStyle(Style.EMPTY.withColor(0xF2C86B)));
+        }
         lines.add(Component.translatable(type.summaryTranslationKey())
                 .withStyle(Style.EMPTY.withColor(0xE6DDD2)));
 

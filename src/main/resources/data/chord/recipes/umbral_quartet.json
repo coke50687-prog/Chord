@@ -1,0 +1,35 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "RCV",
+    "ANM",
+    " O "
+  ],
+  "key": {
+    "R": {
+      "item": "chord:rime_cleave"
+    },
+    "C": {
+      "item": "chord:crimson_brand"
+    },
+    "V": {
+      "item": "chord:verdant_gale"
+    },
+    "A": {
+      "item": "chord:chroma_saber"
+    },
+    "N": {
+      "item": "minecraft:nether_star"
+    },
+    "M": {
+      "item": "minecraft:amethyst_shard"
+    },
+    "O": {
+      "item": "minecraft:obsidian"
+    }
+  },
+  "result": {
+    "item": "chord:umbral_quartet",
+    "count": 1
+  }
+}

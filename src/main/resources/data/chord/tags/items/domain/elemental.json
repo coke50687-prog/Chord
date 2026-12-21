@@ -5,6 +5,12 @@
     "chord:frost_cluster",
     "chord:burst_orb",
     "chord:cyclone_disc",
-    "chord:cross_beam"
+    "chord:cross_beam",
+    "chord:rime_cleave",
+    "chord:sandmaw_jaws",
+    "chord:quicksand_vortex",
+    "chord:glacier_surge",
+    "chord:magma_crater",
+    "chord:breaker_cleave"
   ]
 }

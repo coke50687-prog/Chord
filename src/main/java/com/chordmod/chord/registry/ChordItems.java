@@ -1,6 +1,8 @@
 package com.chordmod.chord.registry;
 
 import com.chordmod.chord.ChordMod;
+import com.chordmod.chord.core.ChordDomain;
+import com.chordmod.chord.core.ChordFlailItem;
 import com.chordmod.chord.core.ChordOverdriveKeyItem;
 import com.chordmod.chord.core.ChordRelicItem;
 import com.chordmod.chord.core.ChordRelicType;
@@ -81,10 +83,86 @@ public final class ChordItems {
             () -> new ChordRelicItem(ChordRelicType.CROSS_BEAM));
     public static final RegistryObject<Item> HOLY_PILLAR = ITEMS.register("holy_pillar",
             () -> new ChordRelicItem(ChordRelicType.HOLY_PILLAR));
-    public static final RegistryObject<Item> SKY_FRACTURE = ITEMS.register("sky_fracture",
-            () -> new ChordRelicItem(ChordRelicType.SKY_FRACTURE));
     public static final RegistryObject<Item> ETHEREAL_BLADES = ITEMS.register("ethereal_blades",
             () -> new ChordRelicItem(ChordRelicType.ETHEREAL_BLADES));
+    // v0.6.0 "Blades & Domains"
+    public static final RegistryObject<Item> SEVERED_COURT = ITEMS.register("severed_court",
+            () -> new ChordRelicItem(ChordRelicType.SEVERED_COURT));
+    public static final RegistryObject<Item> HOLLOW_SPINDLE = ITEMS.register("hollow_spindle",
+            () -> new ChordRelicItem(ChordRelicType.HOLLOW_SPINDLE));
+    public static final RegistryObject<Item> RIME_CLEAVE = ITEMS.register("rime_cleave",
+            () -> new ChordRelicItem(ChordRelicType.RIME_CLEAVE));
+    public static final RegistryObject<Item> CRIMSON_BRAND = ITEMS.register("crimson_brand",
+            () -> new ChordRelicItem(ChordRelicType.CRIMSON_BRAND));
+    public static final RegistryObject<Item> VERDANT_GALE = ITEMS.register("verdant_gale",
+            () -> new ChordRelicItem(ChordRelicType.VERDANT_GALE));
+    public static final RegistryObject<Item> STARLIGHT_FLURRY = ITEMS.register("starlight_flurry",
+            () -> new ChordRelicItem(ChordRelicType.STARLIGHT_FLURRY));
+    public static final RegistryObject<Item> CHROMA_SABER = ITEMS.register("chroma_saber",
+            () -> new ChordRelicItem(ChordRelicType.CHROMA_SABER));
+    public static final RegistryObject<Item> UMBRAL_QUARTET = ITEMS.register("umbral_quartet",
+            () -> new ChordRelicItem(ChordRelicType.UMBRAL_QUARTET));
+    // v0.7.0 "万灵与兽潮"
+    public static final RegistryObject<Item> SPORE_LANTERN = ITEMS.register("spore_lantern",
+            () -> new ChordRelicItem(ChordRelicType.SPORE_LANTERN));
+    public static final RegistryObject<Item> GRAVE_PACT = ITEMS.register("grave_pact",
+            () -> new ChordRelicItem(ChordRelicType.GRAVE_PACT));
+    public static final RegistryObject<Item> ABYSSAL_TENDRIL = ITEMS.register("abyssal_tendril",
+            () -> new ChordRelicItem(ChordRelicType.ABYSSAL_TENDRIL));
+    public static final RegistryObject<Item> CRIMSON_RETURN = ITEMS.register("crimson_return",
+            () -> new ChordRelicItem(ChordRelicType.CRIMSON_RETURN));
+    public static final RegistryObject<Item> NECTAR_STING = ITEMS.register("nectar_sting",
+            () -> new ChordRelicItem(ChordRelicType.NECTAR_STING));
+    public static final RegistryObject<Item> FURY_HIVE = ITEMS.register("fury_hive",
+            () -> new ChordRelicItem(ChordRelicType.FURY_HIVE));
+    public static final RegistryObject<Item> SUNDER_PLUME = ITEMS.register("sunder_plume",
+            () -> new ChordRelicItem(ChordRelicType.SUNDER_PLUME));
+    // v0.8.0 "沙暴与恐慑"
+    public static final RegistryObject<Item> SANDMAW_JAWS = ITEMS.register("sandmaw_jaws",
+            () -> new ChordRelicItem(ChordRelicType.SANDMAW_JAWS));
+    public static final RegistryObject<Item> QUICKSAND_VORTEX = ITEMS.register("quicksand_vortex",
+            () -> new ChordRelicItem(ChordRelicType.QUICKSAND_VORTEX));
+    public static final RegistryObject<Item> DREAD_VISAGE = ITEMS.register("dread_visage",
+            () -> new ChordRelicItem(ChordRelicType.DREAD_VISAGE));
+    public static final RegistryObject<Item> CRIMSON_TETHER = ITEMS.register("crimson_tether",
+            () -> new ChordRelicItem(ChordRelicType.CRIMSON_TETHER));
+    public static final RegistryObject<Item> THUNDERCLAP_PALM = ITEMS.register("thunderclap_palm",
+            () -> new ChordRelicItem(ChordRelicType.THUNDERCLAP_PALM));
+    public static final RegistryObject<Item> GLACIER_SURGE = ITEMS.register("glacier_surge",
+            () -> new ChordRelicItem(ChordRelicType.GLACIER_SURGE));
+    public static final RegistryObject<Item> MAGMA_CRATER = ITEMS.register("magma_crater",
+            () -> new ChordRelicItem(ChordRelicType.MAGMA_CRATER));
+    // v0.8.1 "阶梯刃"
+    public static final RegistryObject<Item> BREAKER_CLEAVE = ITEMS.register("breaker_cleave",
+            () -> new ChordRelicItem(ChordRelicType.BREAKER_CLEAVE));
+    public static final RegistryObject<Item> EXCALIBUR_ARC = ITEMS.register("excalibur_arc",
+            () -> new ChordRelicItem(ChordRelicType.EXCALIBUR_ARC));
+    public static final RegistryObject<Item> TRUE_UMBRAL_DISC = ITEMS.register("true_umbral_disc",
+            () -> new ChordRelicItem(ChordRelicType.TRUE_UMBRAL_DISC));
+    // v0.9.0 "万剑终章"
+    public static final RegistryObject<Item> TRUE_EXCALIBUR_ARC = ITEMS.register("true_excalibur_arc",
+            () -> new ChordRelicItem(ChordRelicType.TRUE_EXCALIBUR_ARC));
+    public static final RegistryObject<Item> TERRA_BLADE = ITEMS.register("terra_blade",
+            () -> new ChordRelicItem(ChordRelicType.TERRA_BLADE));
+    public static final RegistryObject<Item> HORSEMAN_BLADE = ITEMS.register("horseman_blade",
+            () -> new ChordRelicItem(ChordRelicType.HORSEMAN_BLADE));
+    public static final RegistryObject<Item> FESTIVE_BLADE = ITEMS.register("festive_blade",
+            () -> new ChordRelicItem(ChordRelicType.FESTIVE_BLADE));
+    public static final RegistryObject<Item> STAR_WRATH = ITEMS.register("star_wrath",
+            () -> new ChordRelicItem(ChordRelicType.STAR_WRATH));
+    public static final RegistryObject<Item> MEOW_PRISM = ITEMS.register("meow_prism",
+            () -> new ChordRelicItem(ChordRelicType.MEOW_PRISM));
+    public static final RegistryObject<Item> ZENITH_CHORUS = ITEMS.register("zenith_chorus",
+            () -> new ChordRelicItem(ChordRelicType.ZENITH_CHORUS));
+    // v0.10.0 "共鸣伴生与弦音连枷"
+    public static final RegistryObject<Item> YOYO_GLOVE = ITEMS.register("yoyo_glove",
+            () -> new ChordRelicItem(ChordRelicType.YOYO_GLOVE));
+    public static final RegistryObject<Item> LUNAR_CHAKRAM = ITEMS.register("lunar_chakram",
+            () -> new ChordRelicItem(ChordRelicType.LUNAR_CHAKRAM));
+    public static final RegistryObject<Item> PRISM_RIBBON = ITEMS.register("prism_ribbon",
+            () -> new ChordRelicItem(ChordRelicType.PRISM_RIBBON));
+    public static final RegistryObject<Item> STAR_CHAIN_FLAIL = ITEMS.register("star_chain_flail",
+            ChordFlailItem::new);
     public static final RegistryObject<Item> OVERDRIVE_KEY = ITEMS.register("overdrive_key",
             ChordOverdriveKeyItem::new);
 
@@ -93,44 +171,22 @@ public final class ChordItems {
                     .title(Component.translatable("itemGroup.chord"))
                     .icon(() -> new ItemStack(STARFALL_PENDANT.get()))
                     .displayItems((parameters, output) -> {
-                        // Celestial (星穹 5)
-                        output.accept(STARFALL_PENDANT.get());
-                        output.accept(HOURGLASS.get());
-                        output.accept(SINGULARITY.get());
-                        output.accept(DIMENSION_CUT.get());
-                        output.accept(SUPERNOVA.get());
-                        // Botanic (生命 5)
-                        output.accept(SPIRIT_SEED.get());
-                        output.accept(DANDELION_SPORE.get());
-                        output.accept(CRIMSON_BLOSSOM.get());
-                        output.accept(AURORA_VORTEX.get());
-                        output.accept(ASTRAL_ORBIT.get());
-                        // Elemental (元素 5)
-                        output.accept(REFRACTING_PRISM.get());
-                        output.accept(FROST_CLUSTER.get());
-                        output.accept(BURST_ORB.get());
-                        output.accept(CYCLONE_DISC.get());
-                        output.accept(CROSS_BEAM.get());
-                        // Mecha (机械 5)
-                        output.accept(BIT_FUNNEL.get());
-                        output.accept(METRONOME.get());
-                        output.accept(TESLA_COIL.get());
-                        output.accept(EXPANDING_RING.get());
-                        output.accept(CRESCENT_BLADE.get());
-                        // Xia (「侠」5)
-                        output.accept(INK_SLASH.get());
-                        output.accept(MYRIAD_SWORDS.get());
-                        output.accept(TAIJI_ARRAY.get());
-                        output.accept(SEAL_TALISMAN.get());
-                        output.accept(HEAVENLY_TRIBULATION.get());
-                        // Radiant (辉光 5)
-                        output.accept(DIVINE_AVATAR.get());
-                        output.accept(JUDGMENT_SWORD.get());
-                        output.accept(HOLY_PILLAR.get());
-                        output.accept(SKY_FRACTURE.get());
-                        output.accept(ETHEREAL_BLADES.get());
+                        // v0.7.0: automatically ordered across all seven domains.
+                        for (ChordDomain domain : ChordDomain.values()) {
+                            for (ChordRelicType type : ChordRelicType.values()) {
+                                if (type.domain() != domain) {
+                                    continue;
+                                }
+                                Item item = relicItem(type);
+                                if (item != null) {
+                                    output.accept(item);
+                                }
+                            }
+                        }
                         // Full-Chord Overdrive key
                         output.accept(OVERDRIVE_KEY.get());
+                        // v0.10.0 main-hand mechanics item (not a Curios relic)
+                        output.accept(STAR_CHAIN_FLAIL.get());
                     })
                     .build());
 

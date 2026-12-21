@@ -3,12 +3,13 @@ package com.chordmod.chord.core;
 import javax.annotation.Nullable;
 
 /**
- * The six chord domains of Chord (v0.3.0+).
+ * The seven chord domains of Chord (v0.3.0+; v0.7.0 added {@link #ABYSSAL}).
  *
  * Translation keys used by this enum:
  * chord.domain.celestial / chord.domain.botanic (display: 生命系 / Life)
  * chord.domain.elemental / chord.domain.mecha
  * chord.domain.xia (display: 「侠」 / Xia) / chord.domain.radiant (display: 辉光系 / Radiant)
+ * chord.domain.abyssal (display: 深渊系 / Abyssal)
  */
 public enum ChordDomain {
     CELESTIAL("celestial", 0xF5D76E, 0xA882FF, "✦"),
@@ -16,7 +17,8 @@ public enum ChordDomain {
     ELEMENTAL("elemental", 0x62D8FF, 0xFF7CE5, "◇"),
     MECHA("mecha", 0x38E4D8, 0xFFB347, "◈"),
     XIA("xia", 0xE8C87E, 0x262B35, "墨"),
-    RADIANT("radiant", 0xFFF3C4, 0xFFCB6B, "☀");
+    RADIANT("radiant", 0xFFF3C4, 0xFFCB6B, "☀"),
+    ABYSSAL("abyssal", 0x9B5CFF, 0x22122E, "渊");
 
     private final String id;
     private final int primaryColor;

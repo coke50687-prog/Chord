@@ -1,0 +1,14 @@
+{
+  "parent": "minecraft:item/handheld",
+  "textures": {
+    "layer0": "chord:item/star_chain_flail"
+  },
+  "overrides": [
+    {
+      "predicate": {
+        "chord:cast": 1.0
+      },
+      "model": "chord:item/star_chain_flail_cast"
+    }
+  ]
+}

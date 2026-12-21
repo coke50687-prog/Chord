@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " G ",
+    "SPS",
+    " G "
+  ],
+  "key": {
+    "G": {
+      "item": "minecraft:glowstone_dust"
+    },
+    "S": {
+      "item": "minecraft:amethyst_shard"
+    },
+    "P": {
+      "item": "chord:starfall_pendant"
+    }
+  },
+  "result": {
+    "item": "chord:starlight_flurry",
+    "count": 1
+  }
+}

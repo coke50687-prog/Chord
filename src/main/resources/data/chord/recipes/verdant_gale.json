@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " L ",
+    "SVS",
+    " L "
+  ],
+  "key": {
+    "L": {
+      "item": "minecraft:oak_leaves"
+    },
+    "S": {
+      "item": "minecraft:stick"
+    },
+    "V": {
+      "item": "chord:spirit_seed"
+    }
+  },
+  "result": {
+    "item": "chord:verdant_gale",
+    "count": 1
+  }
+}

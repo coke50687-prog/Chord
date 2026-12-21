@@ -1,0 +1,26 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " P ",
+    "RBR",
+    " C "
+  ],
+  "key": {
+    "P": {
+      "item": "minecraft:phantom_membrane"
+    },
+    "R": {
+      "item": "minecraft:redstone"
+    },
+    "B": {
+      "item": "minecraft:bat_spawn_egg"
+    },
+    "C": {
+      "item": "minecraft:crimson_fungus"
+    }
+  },
+  "result": {
+    "item": "chord:crimson_return",
+    "count": 1
+  }
+}

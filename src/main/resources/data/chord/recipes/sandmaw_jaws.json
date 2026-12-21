@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "B B",
+    "SBS",
+    " T "
+  ],
+  "key": {
+    "B": {
+      "item": "minecraft:bone_block"
+    },
+    "S": {
+      "item": "minecraft:sandstone"
+    },
+    "T": {
+      "item": "minecraft:bone"
+    }
+  },
+  "result": {
+    "item": "chord:sandmaw_jaws",
+    "count": 1
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " H ",
+    "HNH",
+    " P "
+  ],
+  "key": {
+    "H": {
+      "item": "minecraft:honeycomb"
+    },
+    "N": {
+      "item": "minecraft:honey_bottle"
+    },
+    "P": {
+      "item": "minecraft:pointed_dripstone"
+    }
+  },
+  "result": {
+    "item": "chord:nectar_sting",
+    "count": 1
+  }
+}

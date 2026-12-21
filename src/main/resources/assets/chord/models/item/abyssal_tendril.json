@@ -1,6 +1,6 @@
 {
   "parent": "minecraft:item/generated",
   "textures": {
-    "layer0": "chord:item/sky_fracture"
+    "layer0": "chord:item/abyssal_tendril"
   }
 }

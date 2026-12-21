@@ -15,17 +15,28 @@ import net.minecraft.sounds.SoundEvent;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.tags.TagKey;
+import net.minecraft.util.RandomSource;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.TamableAnimal;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.AxeItem;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.SwordItem;
+import net.minecraft.world.item.TridentItem;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.living.LivingHurtEvent;
@@ -47,7 +58,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.Comparator;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Server-side one-way sequential relay pipeline for Chord relics.
@@ -58,19 +71,46 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class ChordPipelineEngine {
     public static final ThreadLocal<Boolean> IN_CHORD_DAMAGE = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
+    /** Origin of a chain root; domain auto slashes never call active-charge paths. */
+    public enum TriggerSource {
+        ACTIVE_HIT,
+        AIR_SWING,
+        METRONOME,
+        DOMAIN_RESONANCE,
+        COMPANION
+    }
+
+    /** Root routing classification for Proxy Summon (Prism Ribbon first slot). */
+    public enum ProxyRoute {
+        NONE,
+        ROOT_CHAIN,
+        RIBBON_MARK_ONLY
+    }
+
     private static final Map<UUID, Deque<PendingTask>> PENDING_TASKS = new HashMap<>();
     private static final List<SingularityField> SINGULARITIES = new ArrayList<>();
     private static final List<VortexField> VORTEX_FIELDS = new ArrayList<>();
     private static final Map<UUID, Long> COOLDOWNS = new HashMap<>();
+    private static final Map<UUID, Long> LAST_AIR_SWING_TICKS = new HashMap<>();
+    private static final Map<Integer, CrimsonBrandState> CRIMSON_BRANDS = new HashMap<>();
+    private static final Map<UUID, Integer> CHROMA_COUNTERS = new HashMap<>();
     private static final Map<Integer, Long> SEAL_IMMUNE_UNTIL = new HashMap<>();
-    private static final TagKey<EntityType<?>> SEAL_IMMUNE_TAG =
-            TagKey.create(Registries.ENTITY_TYPE, new ResourceLocation("chord", "seal_immune"));
     private static final double VORTEX_MAX_PULL_ACCEL = 0.11D;
     private static final int ASTRAL_RING_HIT_COOLDOWN_TICKS = 10;
     private static final int ETHEREAL_BLADE_SHARED_COOLDOWN_TICKS = 6;
+    private static final AtomicLong NEXT_ROOT_ATTACK_ID = new AtomicLong(0L);
     private static long serverTick = 0L;
 
     private ChordPipelineEngine() {
+    }
+
+    private static TagKey<EntityType<?>> sealImmuneTag() {
+        return SealImmuneTagHolder.TAG;
+    }
+
+    private static final class SealImmuneTagHolder {
+        static final TagKey<EntityType<?>> TAG =
+                TagKey.create(Registries.ENTITY_TYPE, new ResourceLocation("chord", "seal_immune"));
     }
 
     @SubscribeEvent
@@ -81,7 +121,11 @@ public final class ChordPipelineEngine {
         if (Boolean.TRUE.equals(IN_CHORD_DAMAGE.get())) {
             return;
         }
-        if (!(event.getSource().getEntity() instanceof ServerPlayer player)) {
+        Entity directEntity = event.getSource().getDirectEntity();
+        Entity causingEntity = event.getSource().getEntity();
+        if (!(directEntity instanceof ServerPlayer player) || causingEntity != player) {
+            // Only direct player melee/weapon attacks qualify; ordinary projectiles and
+            // ribbon effect damage never reach the mark/root routing below.
             return;
         }
         LivingEntity target = event.getEntity();
@@ -99,8 +143,24 @@ public final class ChordPipelineEngine {
         float minBaseDamage = (float) ChordConfig.minBaseDamage();
         float maxBaseDamage = (float) ChordConfig.maxBaseDamage();
         float baseDamage = Math.max(minBaseDamage, Math.min(event.getAmount(), maxBaseDamage));
+        long rootAttackId = nextRootAttackId();
+        // Direct active attack: only this path and air-swing first real hit may grant Overdrive charge.
+        ChordOverdriveManager.onActiveAttackTrigger(player);
+        List<ChordRelicType> chainPreview = ChordCuriosHelper.getOrderedChordChain(player);
+        ChordSpindleManager.onDirectActiveHit(player, rootAttackId, serverTick);
         ChordAvatarManager.onPlayerActiveAttack(player, target, baseDamage);
-        triggerInternal(player, target.position(), target, baseDamage, true);
+        if (classifyProxyRoute(chainPreview, ChordConfig::isRelicEnabled)
+                == ProxyRoute.RIBBON_MARK_ONLY) {
+            // First slot is Prism Ribbon: keep original damage + active charge, cut root chain,
+            // and only update the latest marked target for the persistent ribbon.
+            ChordCompanionManager.onProxyOwnerAttack(player, target, serverTick);
+            return;
+        }
+        TriggerOptions options = new TriggerOptions();
+        options.source = TriggerSource.ACTIVE_HIT;
+        options.rootAttackId = rootAttackId;
+        options.chainOverride = chainPreview;
+        triggerWithOptions(player, target.position(), target, baseDamage, options);
     }
 
     @SubscribeEvent
@@ -113,7 +173,9 @@ public final class ChordPipelineEngine {
             SEAL_IMMUNE_UNTIL.entrySet().removeIf(entry -> entry.getValue() <= serverTick);
         }
         tickPullFields();
+        tickCrimsonBrands();
         processPendingTasks();
+        ChordSpindleManager.onServerTick(event.getServer(), serverTick);
         int metronomeInterval = Math.max(1, ChordConfig.metronomeIntervalTicks());
         if (ChordConfig.isRelicEnabled(ChordRelicType.METRONOME)
                 && serverTick % metronomeInterval == 0) {
@@ -136,7 +198,16 @@ public final class ChordPipelineEngine {
         SINGULARITIES.clear();
         VORTEX_FIELDS.clear();
         COOLDOWNS.clear();
+        LAST_AIR_SWING_TICKS.clear();
+        CRIMSON_BRANDS.clear();
+        CHROMA_COUNTERS.clear();
         SEAL_IMMUNE_UNTIL.clear();
+        NEXT_ROOT_ATTACK_ID.set(0L);
+        ChordSpindleManager.clearAll();
+        ChordChainDispatcher.resetRuntimeState();
+        ChordV090BladeManager.clearRuntimeState();
+        ChordCompanionManager.clearRuntimeState();
+        ChordFlailManager.clearRuntimeState();
         serverTick = 0L;
     }
 
@@ -176,8 +247,15 @@ public final class ChordPipelineEngine {
 
     private static void schedule(ChainContext ctx, int delayTicks, Runnable action) {
         UUID playerId = ctx.player.getUUID();
+        Runnable guarded = () -> {
+            if (ctx.player == null || ctx.player.isRemoved() || !ctx.player.isAlive()
+                    || ctx.player.hasDisconnected() || ctx.player.serverLevel() != ctx.level) {
+                return;
+            }
+            action.run();
+        };
         PENDING_TASKS.computeIfAbsent(playerId, key -> new ArrayDeque<>())
-                .addLast(new PendingTask(serverTick + Math.max(0, delayTicks), action));
+                .addLast(new PendingTask(serverTick + Math.max(0, delayTicks), guarded));
     }
 
     private static void scanMetronomePlayers(@Nullable MinecraftServer server) {
@@ -208,7 +286,9 @@ public final class ChordPipelineEngine {
             }
             float attackDamage = (float) player.getAttributeValue(Attributes.ATTACK_DAMAGE);
             float baseDamage = Math.max(6.0F, attackDamage * 0.85F);
-            triggerInternal(player, target.position(), target, baseDamage, false);
+            TriggerOptions options = new TriggerOptions();
+            options.source = TriggerSource.METRONOME;
+            triggerWithOptions(player, target.position(), target, baseDamage, options);
         }
     }
 
@@ -250,16 +330,256 @@ public final class ChordPipelineEngine {
      * Triggers the whole sequential chain from a single hit point. Also used by /chord test.
      */
     public static boolean triggerAt(ServerPlayer player, Vec3 hitPos, @Nullable LivingEntity initialTarget, float baseDamage) {
-        return triggerInternal(player, hitPos, initialTarget, baseDamage, false);
+        TriggerOptions options = new TriggerOptions();
+        options.source = TriggerSource.METRONOME;
+        return triggerWithOptions(player, hitPos, initialTarget, baseDamage, options);
     }
 
-    private static boolean triggerInternal(ServerPlayer player, Vec3 hitPos, @Nullable LivingEntity initialTarget,
-                                           float baseDamage, boolean activeAttack) {
-        if (player == null || hitPos == null || !(player.level() instanceof ServerLevel level)) {
+    /**
+     * First enabled relic in strict Curios slot order; disabled entries are skipped before
+     * deciding the effective first slot for Proxy Summon routing.
+     */
+    @Nullable
+    public static ChordRelicType effectiveFirstRelic(@Nullable List<ChordRelicType> chain,
+                                                      @Nullable java.util.function.Predicate<ChordRelicType> enabledCheck) {
+        if (chain == null || chain.isEmpty()) {
+            return null;
+        }
+        for (ChordRelicType relic : chain) {
+            if (relic == null) {
+                continue;
+            }
+            if (enabledCheck == null || enabledCheck.test(relic)) {
+                return relic;
+            }
+        }
+        return null;
+    }
+
+    /** Pure Proxy Summon routing decision used by direct attacks and flail requests. */
+    public static ProxyRoute classifyProxyRoute(@Nullable List<ChordRelicType> chain,
+                                                @Nullable java.util.function.Predicate<ChordRelicType> enabledCheck) {
+        ChordRelicType first = effectiveFirstRelic(chain, enabledCheck);
+        if (first == null) {
+            return ProxyRoute.NONE;
+        }
+        return first == ChordRelicType.PRISM_RIBBON
+                ? ProxyRoute.RIBBON_MARK_ONLY : ProxyRoute.ROOT_CHAIN;
+    }
+
+    /**
+     * Independent weapon-equivalent root entry (used by Star Chain Flail pulses/recall).
+     * Starts the full chain from slot 0 anchored at the emitter without relaxing
+     * {@link ChordChainDispatcher#validateSource}. When the effective first slot is Prism
+     * Ribbon it only marks/submits a ribbon strike request and never starts a second engine.
+     */
+    public static boolean triggerFromEmitter(@Nullable ServerPlayer player,
+                                             @Nullable Vec3 emitterPos,
+                                             @Nullable LivingEntity target,
+                                             float baseDamage) {
+        if (player == null || emitterPos == null || !player.isAlive()
+                || player.isSpectator() || !(player.level() instanceof ServerLevel level)) {
             return false;
         }
-        if (activeAttack) {
-            ChordOverdriveManager.onActiveAttackTrigger(player);
+        List<ChordRelicType> chain = ChordCuriosHelper.getOrderedChordChain(player);
+        ProxyRoute route = classifyProxyRoute(chain, ChordConfig::isRelicEnabled);
+        if (route == ProxyRoute.NONE) {
+            return false;
+        }
+        Vec3 origin = finiteVec(emitterPos);
+        if (route == ProxyRoute.RIBBON_MARK_ONLY) {
+            ChordCompanionManager.requestRibbonStrike(player, origin, target, serverTick);
+            return true;
+        }
+        TriggerOptions options = new TriggerOptions();
+        options.source = TriggerSource.COMPANION;
+        options.rootAttackId = nextRootAttackId();
+        options.chainOverride = chain;
+        options.anchor = ChainAnchor.emitterPath(origin,
+                target != null ? target.getId() : -1);
+        options.bypassCooldown = true;
+        options.resetCooldown = false;
+        options.forbidOverdriveCharge = true;
+        options.forbidSpindleCharge = true;
+        options.forbidRevenantInfect = true;
+        return triggerWithOptions(player, origin, target, baseDamage, options);
+    }
+
+    private static Vec3 finiteVec(Vec3 value) {
+        if (value == null || !Double.isFinite(value.x) || !Double.isFinite(value.y)
+                || !Double.isFinite(value.z)) {
+            return Vec3.ZERO;
+        }
+        return value;
+    }
+
+    public static long nextRootAttackId() {
+        return NEXT_ROOT_ATTACK_ID.incrementAndGet();
+    }
+
+    public static long nextRootChainId() {
+        return nextRootAttackId();
+    }
+
+    public static long currentTick() {
+        return serverTick;
+    }
+
+    public static float resolveBaseDamage(ServerPlayer player) {
+        float attackDamage = player != null ? (float) player.getAttributeValue(Attributes.ATTACK_DAMAGE) : 4.0F;
+        float minBaseDamage = (float) ChordConfig.minBaseDamage();
+        float maxBaseDamage = (float) ChordConfig.maxBaseDamage();
+        return Math.max(minBaseDamage, Math.min(attackDamage, maxBaseDamage));
+    }
+
+    /** Only direct active hits and air-swing first real hits may ever grant Overdrive charge. */
+    public static boolean allowsOverdriveCharge(@Nullable TriggerSource source, boolean forbidOverdriveCharge) {
+        return ChordSpindleManager.allowsOverdriveCharge(source, forbidOverdriveCharge);
+    }
+
+    public static boolean allowsSpindleCharge(@Nullable TriggerSource source, boolean forbidSpindleCharge) {
+        return ChordSpindleManager.isChargeSourceAllowed(source, forbidSpindleCharge);
+    }
+
+    /**
+     * Issues a ticket anchored at the chain slot currently executing in {@code ctx}.
+     * Root chains use {@code ctx.depth} directly; async segments add their snapshot offset
+     * so nested async tickets keep the same absolute slot coordinates as the live chain.
+     */
+    private static ChordChainTicket issueTicketForCurrentSlot(ChainContext ctx,
+                                                              float scale, float procMult,
+                                                              int color, int domainOrd,
+                                                              boolean addForbidOverdrive,
+                                                              boolean addForbidSpindle,
+                                                              boolean addForbidRevenant) {
+        int sourceIndex = ctx.chainOffset + ctx.depth;
+        List<ChordRelicType> snapshot = ctx.ticketSnapshot != null
+                ? ctx.ticketSnapshot : ctx.chain;
+        return ChordChainTicket.atSlot(ctx.player.getUUID(), ctx.level.dimension(), ctx.rootBudget,
+                snapshot, sourceIndex, ctx.asyncGeneration + 1, ctx.endExclusive,
+                scale, procMult, ctx.baseDamage,
+                ctx.nextBonusDamageMultiplier, ctx.bladeDamageMultiplier, color, domainOrd,
+                ctx.forbidOverdriveCharge || addForbidOverdrive,
+                ctx.forbidSpindleCharge || addForbidSpindle,
+                ctx.forbidRevenantInfect || addForbidRevenant, ctx.anchor);
+    }
+
+    /**
+     * Unified async ticket dispatch: re-enters the sequential pipeline with every ticket field
+     * forwarded into the new chain context.
+     */
+    static boolean dispatchFromTicket(ServerPlayer owner,
+                                             List<ChordRelicType> validSuffix,
+                                             @Nullable LivingEntity target,
+                                             Vec3 hitPos,
+                                             ChordChainTicket ticket,
+                                             int grantedBudget,
+                                             float overrideBaseDamage) {
+        if (owner == null || validSuffix == null || validSuffix.isEmpty()
+                || hitPos == null || ticket == null) {
+            return false;
+        }
+        TriggerOptions options = new TriggerOptions();
+        options.source = TriggerSource.DOMAIN_RESONANCE;
+        options.existingRootChainId = ticket.rootChainId();
+        options.chainOverride = List.copyOf(validSuffix);
+        options.startDepth = 0;
+        options.inheritedColor = ticket.inheritedColor();
+        options.inheritedDomainOrdinal = ticket.inheritedDomainOrdinal();
+        options.scale = ticket.scale();
+        options.procMult = ticket.procMult();
+        options.bonusDamageMultiplier = ticket.bonusDamageMultiplier();
+        options.bladeDamageMultiplier = ticket.bladeDamageMultiplier();
+        options.branchBudget = Math.max(0, grantedBudget);
+        options.isSpine = true;
+        options.forbidOverdriveCharge = ticket.forbidOverdriveCharge();
+        options.forbidSpindleCharge = ticket.forbidSpindleCharge();
+        options.forbidRevenantInfect = ticket.forbidRevenantInfect();
+        options.anchor = ticket.anchor();
+        options.asyncGeneration = ticket.generation();
+        options.chainOffset = ticket.nextIndex();
+        options.originalChainSnapshot = ticket.chainSnapshot();
+        options.rootBudget = ticket.rootBudget();
+        options.endExclusive = ticket.validEnd(validSuffix.size());
+        options.bypassCooldown = true;
+        options.resetCooldown = false;
+        options.remainingDepth = -1;
+        float baseDamage = overrideBaseDamage > 0.0F
+                ? overrideBaseDamage : ticket.baseDamage();
+        return triggerWithOptions(owner, hitPos, target, baseDamage, options);
+    }
+
+    private static int initialBudget(List<ChordRelicType> chain, int start) {
+        for (int i = start; i < chain.size(); i++) {
+            switch (chain.get(i)) {
+                case NECTAR_STING:
+                    return Math.max(4, ChordConfig.beeSwarmChainBudget()
+                            * (ChordConfig.nectarStingBeeCount() + ChordConfig.furyHiveSplitCount()));
+                case SPORE_LANTERN:
+                    return Math.max(4, ChordConfig.sporeLanternChainBudget() * 3);
+                case HOLLOW_SPINDLE:
+                    return Math.max(4, ChordConfig.branchBudget());
+                case TRUE_UMBRAL_DISC:
+                    return Math.max(4, ChordConfig.trueUmbralDiscChainBudget());
+                case TRUE_EXCALIBUR_ARC:
+                    return Math.max(4, 12);
+                case TERRA_BLADE:
+                    return Math.max(4, ChordConfig.terraBladeChainBudget());
+                case HORSEMAN_BLADE:
+                    return Math.max(4, ChordConfig.horsemanChainBudget());
+                case FESTIVE_BLADE:
+                    return Math.max(4, ChordConfig.festiveChainBudget());
+                case STAR_WRATH:
+                    return Math.max(4, ChordConfig.starWrathChainBudget());
+                case MEOW_PRISM:
+                    return Math.max(4, ChordConfig.meowChainBudget());
+                case ZENITH_CHORUS:
+                    return Math.max(4, ChordConfig.zenithChorusChainBudget());
+                default:
+                    break;
+            }
+        }
+        return Math.max(4, ChordConfig.gravePactServantChainBudget());
+    }
+
+    private static final class TriggerOptions {
+        ChordChainTicket.RootBudget rootBudget;
+        int endExclusive = Integer.MAX_VALUE;
+        TriggerSource source = TriggerSource.METRONOME;
+        long rootAttackId = 0L;
+        int startDepth = 0;
+        int inheritedColor = -1;
+        int inheritedDomainOrdinal = -1;
+        int overrideInheritedColor = -1;
+        float scale = 1.0F;
+        float procMult = 1.0F;
+        float bonusDamageMultiplier = 1.0F;
+        float bladeDamageMultiplier = 1.0F;
+        int branchBudget = -1;
+        int asyncGeneration = 0;
+        long existingRootChainId = 0L;
+        int chainOffset = 0;
+        @Nullable
+        List<ChordRelicType> originalChainSnapshot;
+        boolean isSpine = true;
+        boolean forbidOverdriveCharge = false;
+        boolean forbidSpindleCharge = false;
+        boolean forbidRevenantInfect = false;
+        int remainingDepth = -1;
+        boolean bypassCooldown = false;
+        boolean resetCooldown = true;
+        @Nullable
+        ChainAnchor anchor;
+        @Nullable
+        RunState sharedRun;
+        @Nullable
+        List<ChordRelicType> chainOverride;
+    }
+
+    private static boolean triggerWithOptions(ServerPlayer player, Vec3 hitPos, @Nullable LivingEntity initialTarget,
+                                              float baseDamage, TriggerOptions options) {
+        if (player == null || hitPos == null || !(player.level() instanceof ServerLevel level)) {
+            return false;
         }
         boolean overdrive = ChordOverdriveManager.isOverdriveActive(player);
         int cooldownTicks = overdrive
@@ -267,39 +587,58 @@ public final class ChordPipelineEngine {
                 : ChordConfig.cooldownTicks();
         UUID playerId = player.getUUID();
         Long last = COOLDOWNS.get(playerId);
-        if (last != null && serverTick - last < cooldownTicks) {
+        if (!options.bypassCooldown && last != null && serverTick - last < cooldownTicks) {
             return false;
         }
-        List<ChordRelicType> chain = ChordCuriosHelper.getOrderedChordChain(player);
-        if (chain.isEmpty()) {
+        List<ChordRelicType> chain = options.chainOverride != null
+                ? options.chainOverride : ChordCuriosHelper.getOrderedChordChain(player);
+        if (chain == null || chain.isEmpty()) {
+            return false;
+        }
+        if (options.startDepth < 0 || options.startDepth >= chain.size()) {
             return false;
         }
         List<ChordRelicType> frozenChain = List.copyOf(chain);
-        COOLDOWNS.put(playerId, serverTick);
-        int budget = overdrive
-                ? ChordConfig.overdriveBranchBudget()
-                : ChordConfig.branchBudget();
-        RunState run = new RunState(budget, initialTarget, false);
-        ChainContext root = new ChainContext(run, frozenChain, player, level, hitPos, null, 1.0F,
-                -1, -1, baseDamage, initialTarget, 0, true, 1.0F, false);
+        if (options.resetCooldown) {
+            COOLDOWNS.put(playerId, serverTick);
+        }
+        int budget = options.branchBudget >= 0
+                ? options.branchBudget
+                : (overdrive ? ChordConfig.overdriveBranchBudget() : ChordConfig.branchBudget());
+        RunState run = options.sharedRun != null
+                ? options.sharedRun : new RunState(budget, initialTarget, false);
+        if (options.sharedRun == null) {
+            run.airSwingGateBlocked = options.source == TriggerSource.AIR_SWING;
+        }
+        long rootAttackId = options.rootAttackId > 0L
+                ? options.rootAttackId
+                : (options.existingRootChainId > 0L
+                ? options.existingRootChainId : nextRootAttackId());
+        List<ChordRelicType> ticketSnapshot = options.originalChainSnapshot != null
+                ? options.originalChainSnapshot : frozenChain;
+        ChordChainTicket.RootBudget rootBudget = options.rootBudget != null ? options.rootBudget
+                : new ChordChainTicket.RootBudget(rootAttackId, initialBudget(frozenChain, options.startDepth));
+        ChainContext root = new ChainContext(run, frozenChain, player, level, hitPos, null, options.scale,
+                options.inheritedColor, options.inheritedDomainOrdinal, baseDamage, initialTarget,
+                options.startDepth, options.isSpine, options.procMult, false,
+                 rootAttackId, options.source, options.bonusDamageMultiplier, options.overrideInheritedColor,
+                 options.bladeDamageMultiplier, options.forbidOverdriveCharge,
+                 options.forbidSpindleCharge, options.forbidRevenantInfect, options.remainingDepth,
+                 options.asyncGeneration, options.chainOffset, ticketSnapshot, rootBudget,
+                 options.endExclusive, options.anchor);
         executeStep(root);
         return true;
     }
 
     private static void executeStep(ChainContext ctx) {
-        if (ctx.depth < 0 || ctx.depth >= ctx.chain.size()) {
+        if (ctx.remainingDepth == 0 || ctx.depth < 0 || ctx.depth >= ctx.chain.size()) {
             return;
         }
         ChordRelicType relic = ctx.chain.get(ctx.depth);
         if (!ChordConfig.isRelicEnabled(relic)) {
-            ChainContext next = new ChainContext(
-                    ctx.run, ctx.chain, ctx.player, ctx.level,
-                    ctx.pos, ctx.prevPos, ctx.scale,
-                    ctx.inheritedColor, ctx.inheritedDomainOrdinal,
-                    ctx.baseDamage, ctx.preferredTarget, ctx.depth + 1, ctx.isSpine,
-                    ctx.procMult, false);
-            next.nextPowerMult = ctx.nextPowerMult;
-            next.nextScaleMult = ctx.nextScaleMult;
+            ChainContext next = buildChild(ctx, ctx.pos, ctx.prevPos, ctx.scale,
+                    ctx.inheritedColor, ctx.inheritedDomainOrdinal, ctx.preferredTarget,
+                    ctx.depth + 1, ctx.isSpine, ctx.procMult, false);
             executeStep(next);
             return;
         }
@@ -312,9 +651,21 @@ public final class ChordPipelineEngine {
         float incomingScale = ctx.nextScaleMult;
         ctx.nextPowerMult = 1.0F;
         ctx.nextScaleMult = 1.0F;
+        float chainBonus = Math.max(1.0F, ctx.nextBonusDamageMultiplier);
         float effScale = (resonant ? ctx.scale * (float) ChordConfig.sameDomainScaleBonus() : ctx.scale)
                 * incomingScale;
-        float dmgMult = (resonant ? (float) ChordConfig.sameDomainDamageBonus() : 1.0F) * incomingPower;
+        float dmgMult = (resonant ? (float) ChordConfig.sameDomainDamageBonus() : 1.0F)
+                * incomingPower * chainBonus;
+        if (relic.isBlade()) {
+            dmgMult *= Math.max(1.0F, ctx.bladeDamageMultiplier);
+            // Severed Court buffs all player-swung blade relics while the domain is active.
+            if (!ctx.forbidOverdriveCharge
+                    && (ctx.source == TriggerSource.ACTIVE_HIT || ctx.source == TriggerSource.AIR_SWING)
+                    && ChordOverdriveManager.isDomainActive(ctx.player, ChordRelicType.SEVERED_COURT)) {
+                effScale *= (float) ChordConfig.severedCourtBladeScaleMultiplier();
+                dmgMult *= (float) ChordConfig.severedCourtBladeDamageMultiplier();
+            }
+        }
 
         Vec3 anchor = resolveAnchor(ctx, relic);
         if (ctx.depth > 0 && ctx.prevPos != null && ctx.prevPos.distanceToSqr(anchor) > 0.25D) {
@@ -351,8 +702,42 @@ public final class ChordPipelineEngine {
             case ASTRAL_ORBIT -> executeAstralOrbit(ctx, relic, anchor, effScale, dmgMult);
             case CROSS_BEAM -> executeCrossBeam(ctx, relic, anchor, effScale, dmgMult);
             case HOLY_PILLAR -> executeHolyPillar(ctx, relic, anchor, effScale, dmgMult);
-            case SKY_FRACTURE -> executeSkyFracture(ctx, relic, anchor, effScale, dmgMult);
             case ETHEREAL_BLADES -> executeEtherealBlades(ctx, relic, anchor, effScale, dmgMult);
+            case SEVERED_COURT -> executeSeveredCourt(ctx, relic, anchor, effScale, dmgMult);
+            case HOLLOW_SPINDLE -> executeHollowSpindle(ctx, relic, anchor, effScale, dmgMult);
+            case RIME_CLEAVE -> executeRimeCleave(ctx, relic, anchor, effScale, dmgMult);
+            case CRIMSON_BRAND -> executeCrimsonBrand(ctx, relic, anchor, effScale, dmgMult);
+            case VERDANT_GALE -> executeVerdantGale(ctx, relic, anchor, effScale, dmgMult);
+            case STARLIGHT_FLURRY -> executeStarlightFlurry(ctx, relic, anchor, effScale, dmgMult);
+            case CHROMA_SABER -> executeChromaSaber(ctx, relic, anchor, effScale, dmgMult);
+            case UMBRAL_QUARTET -> executeUmbralQuartet(ctx, relic, anchor, effScale, dmgMult);
+            case SPORE_LANTERN -> executeSporeLantern(ctx, relic, anchor, effScale, dmgMult);
+            case GRAVE_PACT -> executeGravePact(ctx, relic, anchor, effScale, dmgMult);
+            case ABYSSAL_TENDRIL -> executeAbyssalTendril(ctx, relic, anchor, effScale, dmgMult);
+            case CRIMSON_RETURN -> executeCrimsonReturn(ctx, relic, anchor, effScale, dmgMult);
+            case NECTAR_STING -> executeNectarSting(ctx, relic, anchor, effScale, dmgMult);
+            case FURY_HIVE -> executeFuryHive(ctx, relic, anchor, effScale, dmgMult);
+            case SUNDER_PLUME -> executeSunderPlume(ctx, relic, anchor, effScale, dmgMult);
+            case SANDMAW_JAWS -> executeSandmawJaws(ctx, relic, anchor, effScale, dmgMult);
+            case QUICKSAND_VORTEX -> executeQuicksandVortex(ctx, relic, anchor, effScale, dmgMult);
+            case DREAD_VISAGE -> executeDreadVisage(ctx, relic, anchor, effScale, dmgMult);
+            case CRIMSON_TETHER -> executeCrimsonTether(ctx, relic, anchor, effScale, dmgMult);
+            case THUNDERCLAP_PALM -> executeThunderclapPalm(ctx, relic, anchor, effScale, dmgMult);
+            case GLACIER_SURGE -> executeGlacierSurge(ctx, relic, anchor, effScale, dmgMult);
+            case MAGMA_CRATER -> executeMagmaCrater(ctx, relic, anchor, effScale, dmgMult);
+            case BREAKER_CLEAVE -> executeBreakerCleave(ctx, relic, anchor, effScale, dmgMult);
+            case EXCALIBUR_ARC -> executeExcaliburArc(ctx, relic, anchor, effScale, dmgMult);
+            case TRUE_UMBRAL_DISC -> executeTrueUmbralDisc(ctx, relic, anchor, effScale, dmgMult);
+            case TRUE_EXCALIBUR_ARC -> executeTrueExcaliburArc(ctx, relic, anchor, effScale, dmgMult);
+            case TERRA_BLADE -> executeTerraBlade(ctx, relic, anchor, effScale, dmgMult);
+            case HORSEMAN_BLADE -> executeHorsemanBlade(ctx, relic, anchor, effScale, dmgMult);
+            case FESTIVE_BLADE -> executeFestiveBlade(ctx, relic, anchor, effScale, dmgMult);
+            case STAR_WRATH -> executeStarWrath(ctx, relic, anchor, effScale, dmgMult);
+            case MEOW_PRISM -> executeMeowPrism(ctx, relic, anchor, effScale, dmgMult);
+            case ZENITH_CHORUS -> executeZenithChorus(ctx, relic, anchor, effScale, dmgMult);
+            case YOYO_GLOVE -> executeYoyoGlove(ctx, relic, anchor, effScale, dmgMult);
+            case LUNAR_CHAKRAM -> executeLunarChakram(ctx, relic, anchor, effScale, dmgMult);
+            case PRISM_RIBBON -> executePrismRibbon(ctx, relic, anchor, effScale, dmgMult);
         }
     }
 
@@ -362,21 +747,67 @@ public final class ChordPipelineEngine {
      */
     private static Vec3 resolveAnchor(ChainContext ctx, ChordRelicType relic) {
         LivingEntity ref = resolveAnchorEntity(ctx);
-        return switch (relic) {
+        Vec3 base = switch (relic) {
             case SPIRIT_SEED, FROST_CLUSTER, STARFALL_PENDANT, MYRIAD_SWORDS, TAIJI_ARRAY,
                  HEAVENLY_TRIBULATION, JUDGMENT_SWORD, HOLY_PILLAR ->
                     resolveGroundAnchor(ctx.level, ctx.pos, ref);
             case REFRACTING_PRISM, SINGULARITY, DANDELION_SPORE, TESLA_COIL, DIMENSION_CUT,
-                 SEAL_TALISMAN, SUPERNOVA, CYCLONE_DISC, AURORA_VORTEX, ASTRAL_ORBIT ->
+                 SEAL_TALISMAN, SUPERNOVA, CYCLONE_DISC, AURORA_VORTEX, ASTRAL_ORBIT,
+                 HOLLOW_SPINDLE, STARLIGHT_FLURRY ->
                     resolveBodyCenterAnchor(ctx.level, ctx.pos, ref);
             case METRONOME, HOURGLASS -> resolveOverheadAnchor(ctx.level, ctx.pos, ref);
             case BIT_FUNNEL -> resolveGroundAnchor(ctx.level, ctx.pos, ref);
             case INK_SLASH, EXPANDING_RING, BURST_ORB, CRESCENT_BLADE, CRIMSON_BLOSSOM,
-                 CROSS_BEAM, SKY_FRACTURE ->
+                 CROSS_BEAM, SEVERED_COURT, RIME_CLEAVE, CRIMSON_BRAND,
+                 VERDANT_GALE, CHROMA_SABER ->
                     resolveCasterChestAnchor(ctx.player);
             case ETHEREAL_BLADES -> resolveCasterBackAnchor(ctx.player);
             case DIVINE_AVATAR -> ctx.player.position();
+            case UMBRAL_QUARTET -> resolveWaistAnchor(ctx, ref);
+            case SPORE_LANTERN, GRAVE_PACT, SUNDER_PLUME -> resolveBodyCenterAnchor(ctx.level, ctx.pos, ref);
+            case ABYSSAL_TENDRIL -> resolveGroundAnchor(ctx.level, ctx.pos, ref);
+            case CRIMSON_RETURN, NECTAR_STING, FURY_HIVE -> resolveCasterChestAnchor(ctx.player);
+            case SANDMAW_JAWS, DREAD_VISAGE, CRIMSON_TETHER, THUNDERCLAP_PALM ->
+                    resolveBodyCenterAnchor(ctx.level, ctx.pos, ref);
+            case QUICKSAND_VORTEX, GLACIER_SURGE, MAGMA_CRATER ->
+                    resolveGroundAnchor(ctx.level, ctx.pos, ref);
+            case BREAKER_CLEAVE -> resolveGroundAnchor(ctx.level, ctx.pos, ref);
+            case EXCALIBUR_ARC -> resolveCasterChestAnchor(ctx.player);
+            case TRUE_UMBRAL_DISC -> resolveWaistAnchor(ctx, ref);
+            case TRUE_EXCALIBUR_ARC, TERRA_BLADE, HORSEMAN_BLADE, FESTIVE_BLADE,
+                 MEOW_PRISM, ZENITH_CHORUS -> resolveCasterChestAnchor(ctx.player);
+            case STAR_WRATH -> resolveGroundAnchor(ctx.level, ctx.pos, ref);
+            case YOYO_GLOVE, LUNAR_CHAKRAM -> resolveCasterChestAnchor(ctx.player);
+            case PRISM_RIBBON -> resolveBodyCenterAnchor(ctx.level, ctx.pos, ref);
         };
+        return applyChainAnchor(ctx, base);
+    }
+
+    private static Vec3 applyChainAnchor(ChainContext ctx, Vec3 fallback) {
+        if (ctx.anchor == null) {
+            return fallback;
+        }
+        if (ctx.anchor.kind == ChainAnchor.AnchorKind.IMPACT_POINT) {
+            Vec3 impact = ctx.anchor.impact();
+            if (impact.lengthSqr() > 1.0E-8D) {
+                return impact;
+            }
+        }
+        Vec3 origin = ctx.anchor.origin();
+        if (origin.lengthSqr() > 1.0E-8D || ctx.anchor.kind == ChainAnchor.AnchorKind.EMITTER_PATH) {
+            return origin;
+        }
+        return fallback;
+    }
+
+    private static Vec3 resolveWaistAnchor(ChainContext ctx, @Nullable LivingEntity ref) {
+        if (ctx.depth == 0 || ref == null) {
+            if (ctx.depth > 0 && ctx.preferredTarget != null && ctx.preferredTarget.isAlive()) {
+                return ctx.preferredTarget.position().add(0.0D, 0.9D, 0.0D);
+            }
+            return ctx.player.position().add(0.0D, 0.9D, 0.0D);
+        }
+        return ref.position().add(0.0D, 0.9D, 0.0D);
     }
 
     private static Vec3 resolveCasterChestAnchor(ServerPlayer player) {
@@ -400,6 +831,14 @@ public final class ChordPipelineEngine {
                 && !(ctx.preferredTarget instanceof Player)
                 && ctx.preferredTarget.position().distanceToSqr(ctx.pos) <= 16.0D) {
             return ctx.preferredTarget;
+        }
+        if (ctx.anchor != null && ctx.anchor.targetEntityId() >= 0
+                && ctx.level != null) {
+            Entity anchored = ctx.level.getEntity(ctx.anchor.targetEntityId());
+            if (anchored instanceof LivingEntity living && living.isAlive()
+                    && !(living instanceof Player)) {
+                return living;
+            }
         }
         List<LivingEntity> veryNear = findTargets(ctx, ctx.pos, 1.8D);
         return veryNear.isEmpty() ? null : veryNear.get(0);
@@ -643,9 +1082,17 @@ public final class ChordPipelineEngine {
                     startDepth = ctx.depth - 1;
                 }
                 RunState echoRun = new RunState(ChordConfig.echoBudget(), ctx.run.primaryTarget, true);
+                int echoInheritedColor = ctx.overrideInheritedColor >= 0
+                        ? ctx.overrideInheritedColor : relic.primaryColor();
                 ChainContext echoCtx = new ChainContext(echoRun, echoChain, ctx.player, ctx.level,
-                        anchor, anchor, ctx.scale, relic.primaryColor(), relic.domain().ordinal(),
-                        ctx.baseDamage, ctx.preferredTarget, startDepth, true, 1.0F, false);
+                        anchor, anchor, ctx.scale, echoInheritedColor, relic.domain().ordinal(),
+                        ctx.baseDamage, ctx.preferredTarget, startDepth, true, 1.0F, false,
+                        ctx.rootAttackId, ctx.source, ctx.nextBonusDamageMultiplier,
+                        ctx.overrideInheritedColor, ctx.bladeDamageMultiplier,
+                        ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                        ctx.forbidRevenantInfect, -1, ctx.asyncGeneration,
+                        ctx.chainOffset, ctx.ticketSnapshot, ctx.rootBudget, ctx.endExclusive,
+                        ctx.anchor);
                 executeStep(echoCtx);
             });
         }
@@ -912,19 +1359,28 @@ public final class ChordPipelineEngine {
 
     private static void continuePrimary(ChainContext ctx, ChordRelicType relic, Vec3 nextPos, Vec3 nextPrev,
                                         float nextScale, @Nullable LivingEntity nextTarget) {
-        ChainContext next = new ChainContext(
-                ctx.run, ctx.chain, ctx.player, ctx.level,
-                nextPos, nextPrev, nextScale,
-                relic.primaryColor(), relic.domain().ordinal(),
-                ctx.baseDamage, nextTarget, ctx.depth + 1, ctx.isSpine,
-                ctx.procMult, false);
-        next.nextPowerMult = ctx.nextPowerMult;
-        next.nextScaleMult = ctx.nextScaleMult;
+        if (ctx.run.airSwingGateBlocked && ctx.depth == 0) {
+            return;
+        }
+        int nextInheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChainContext next = buildChild(ctx, nextPos, nextPrev, nextScale,
+                nextInheritedColor, relic.domain().ordinal(), nextTarget,
+                ctx.depth + 1, ctx.isSpine, ctx.procMult, false);
         executeStep(next);
     }
 
     private static void continueSecondary(ChainContext ctx, ChordRelicType relic, Vec3 nextPos, Vec3 nextPrev,
                                           float nextScale, @Nullable LivingEntity nextTarget, int branchIndex1Based) {
+        continueSecondary(ctx, relic, nextPos, nextPrev, nextScale, nextTarget, branchIndex1Based, false);
+    }
+
+    private static void continueSecondary(ChainContext ctx, ChordRelicType relic, Vec3 nextPos, Vec3 nextPrev,
+                                          float nextScale, @Nullable LivingEntity nextTarget,
+                                          int branchIndex1Based, boolean forceForbidCharges) {
+        if (ctx.run.airSwingGateBlocked && ctx.depth == 0) {
+            return;
+        }
         if (branchIndex1Based <= 0) {
             return;
         }
@@ -950,15 +1406,49 @@ public final class ChordPipelineEngine {
         if (!ctx.run.tryConsumeBranchBudget()) {
             return;
         }
+        int nextInheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChainContext next = buildChild(ctx, nextPos, nextPrev, nextScale,
+                nextInheritedColor, relic.domain().ordinal(), nextTarget,
+                nextDepth, false, nextProcMult, true,
+                forceForbidCharges || ctx.forbidOverdriveCharge,
+                forceForbidCharges || ctx.forbidSpindleCharge,
+                ctx.forbidRevenantInfect);
+        executeStep(next);
+    }
+
+    private static ChainContext buildChild(ChainContext ctx, Vec3 pos, @Nullable Vec3 prevPos, float scale,
+                                           int inheritedColor, int inheritedDomainOrdinal,
+                                           @Nullable LivingEntity preferredTarget, int depth,
+                                           boolean isSpine, float procMult, boolean alreadyBudgeted) {
+        return buildChild(ctx, pos, prevPos, scale, inheritedColor, inheritedDomainOrdinal,
+                preferredTarget, depth, isSpine, procMult, alreadyBudgeted,
+                ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge, ctx.forbidRevenantInfect);
+    }
+
+    private static ChainContext buildChild(ChainContext ctx, Vec3 pos, @Nullable Vec3 prevPos, float scale,
+                                           int inheritedColor, int inheritedDomainOrdinal,
+                                           @Nullable LivingEntity preferredTarget, int depth,
+                                           boolean isSpine, float procMult, boolean alreadyBudgeted,
+                                           boolean forbidOverdriveCharge,
+                                           boolean forbidSpindleCharge,
+                                           boolean forbidRevenantInfect) {
+        int nextRemainingDepth = ctx.remainingDepth < 0 ? -1 : ctx.remainingDepth - 1;
         ChainContext next = new ChainContext(
                 ctx.run, ctx.chain, ctx.player, ctx.level,
-                nextPos, nextPrev, nextScale,
-                relic.primaryColor(), relic.domain().ordinal(),
-                ctx.baseDamage, nextTarget, nextDepth, false,
-                nextProcMult, true);
+                pos, prevPos, scale,
+                inheritedColor, inheritedDomainOrdinal,
+                ctx.baseDamage, preferredTarget, depth, isSpine,
+                procMult, alreadyBudgeted,
+                ctx.rootAttackId, ctx.source, ctx.nextBonusDamageMultiplier,
+                ctx.overrideInheritedColor, ctx.bladeDamageMultiplier,
+                forbidOverdriveCharge, forbidSpindleCharge,
+                forbidRevenantInfect, nextRemainingDepth,
+                ctx.asyncGeneration, ctx.chainOffset, ctx.ticketSnapshot, ctx.rootBudget,
+                ctx.endExclusive, ctx.anchor);
         next.nextPowerMult = ctx.nextPowerMult;
         next.nextScaleMult = ctx.nextScaleMult;
-        executeStep(next);
+        return next;
     }
 
     public static float fxScale(float baseScale, float procMult) {
@@ -967,6 +1457,7 @@ public final class ChordPipelineEngine {
     }
 
     private static float fxPacketScale(byte fxType, float baseScale, float procMult) {
+        if (fxType == S2CChordFxPacket.FX_TERRA_SPIN) return baseScale;
         float scaled = baseScale * (float) Math.sqrt(Math.max(0.08F, procMult));
         if (fxType == S2CChordFxPacket.FX_TAIJI_ARRAY
                 || fxType == S2CChordFxPacket.FX_EXPANDING_RING
@@ -992,9 +1483,9 @@ public final class ChordPipelineEngine {
         ChordNetwork.sendFxNearby(ctx.level, from, packet);
     }
 
-    private static void dealChordDamage(ChainContext ctx, LivingEntity target, float amount) {
+    private static boolean dealChordDamage(ChainContext ctx, LivingEntity target, float amount) {
         if (target == null || amount <= 0.0F || !target.isAlive()) {
-            return;
+            return false;
         }
         int targetId = target.getId();
         int priorHits = ctx.run.hitCounts.getOrDefault(targetId, 0);
@@ -1006,14 +1497,38 @@ public final class ChordPipelineEngine {
         float finalAmount = amount * ctx.procMult * repeatScale * (float) ChordConfig.globalDamageMultiplier();
 
         boolean previous = IN_CHORD_DAMAGE.get();
+        boolean hit = false;
         IN_CHORD_DAMAGE.set(Boolean.TRUE);
         try {
             target.invulnerableTime = 0;
-            target.hurt(ctx.level.damageSources().indirectMagic(ctx.player, ctx.player), finalAmount);
+            hit = target.hurt(ctx.level.damageSources().indirectMagic(ctx.player, ctx.player), finalAmount);
         } catch (Throwable t) {
             ChordMod.LOGGER.warn("[Chord] Chord damage failed: {}", t.toString());
         } finally {
             IN_CHORD_DAMAGE.set(previous);
+        }
+        if (hit) {
+            if (ctx.run.airSwingGateBlocked && ctx.source == TriggerSource.AIR_SWING && ctx.depth == 0) {
+                releaseAirSwingFirstHit(ctx);
+                // The first real air-swing hit is treated as the direct active hit for spindle feeding.
+            } else {
+                ChordSpindleManager.onDerivedHit(ctx.player, ctx.rootAttackId, ctx.source,
+                        ctx.forbidSpindleCharge, serverTick);
+            }
+        }
+        return hit;
+    }
+
+    private static void releaseAirSwingFirstHit(ChainContext ctx) {
+        if (!ctx.run.airSwingGateBlocked) {
+            return;
+        }
+        ctx.run.airSwingGateBlocked = false;
+        if (allowsOverdriveCharge(ctx.source, ctx.forbidOverdriveCharge)) {
+            ChordOverdriveManager.onActiveAttackTrigger(ctx.player);
+        }
+        if (!ctx.forbidSpindleCharge) {
+            ChordSpindleManager.onDirectActiveHit(ctx.player, ctx.rootAttackId, serverTick);
         }
     }
 
@@ -1037,7 +1552,9 @@ public final class ChordPipelineEngine {
     private static void executeInkSlash(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
                                         float effScale, float dmgMult) {
         Vec3 start = anchor;
-        Vec3 dir = resolveHorizontalDirection(ctx, start, ctx.preferredTarget);
+        // v0.9.0 whitelist migration: old aerial ink wave uses full 3D aim.
+        Vec3 dir = resolveAirBladeBasis(ctx, start, ctx.preferredTarget,
+                ChordAimPolicy.FULL_3D).forward;
         Vec3 end = start.add(dir.scale(ChordConfig.inkSlashRange()));
         sendNodeFx(ctx, S2CChordFxPacket.FX_INK_SLASH, start, end, relic,
                 effScale, 16, ctx.level.random.nextInt());
@@ -1072,15 +1589,96 @@ public final class ChordPipelineEngine {
         }
     }
 
+    public static final int MYRIAD_SWORD_COUNT = 15;
+    private static final int MYRIAD_FIELD_FLAG = 0x40000000;
+    private static final int MYRIAD_SINGLE_SWORD_FLAG = 0x80000000;
+
+    public record MyriadSwordDrop(int index, int delayTicks, Vec3 landing, Vec3 overhead,
+                                  int seed) {
+    }
+
+    /**
+     * Plans independent sword drops inside the Bagua disc: one unique staggered delay per
+     * sword, independent random landing/overhead points and a 6..12 degree diagonal tilt.
+     */
+    public static List<MyriadSwordDrop> planMyriadSwordDrops(@Nullable Vec3 ground,
+                                                             @Nullable Vec3 arrayPos,
+                                                             double arrayRadius, int count,
+                                                             @Nullable RandomSource random) {
+        Vec3 base = ground == null ? Vec3.ZERO : ground;
+        Vec3 overheadCenter = arrayPos == null ? base.add(0.0D, 5.5D, 0.0D) : arrayPos;
+        int total = Math.max(1, count);
+        RandomSource rng = random == null ? RandomSource.create() : random;
+        double discRadius = Math.max(0.6D, arrayRadius);
+        double baseHeight = Math.max(1.5D, overheadCenter.y - base.y);
+        List<MyriadSwordDrop> drops = new ArrayList<>(total);
+        for (int i = 0; i < total; i++) {
+            Vec3 landing = base;
+            Vec3 overhead = overheadCenter;
+            boolean placed = false;
+            for (int attempt = 0; attempt < 16; attempt++) {
+                double landAngle = rng.nextDouble() * Math.PI * 2.0D;
+                double landRadius = discRadius * 0.78D * Math.sqrt(rng.nextDouble());
+                Vec3 candidateLanding = base.add(
+                        Math.cos(landAngle) * landRadius, 0.04D,
+                        Math.sin(landAngle) * landRadius);
+                double tiltDegrees = 6.0D + rng.nextDouble() * (12.0D - 6.0D);
+                double tiltAngle = rng.nextDouble() * Math.PI * 2.0D;
+                double height = Math.max(1.2D,
+                        baseHeight + (rng.nextDouble() - 0.5D) * 1.2D);
+                double horizontal = Math.tan(Math.toRadians(tiltDegrees)) * height;
+                Vec3 candidateOverhead = candidateLanding.add(
+                        -Math.cos(tiltAngle) * horizontal, height,
+                        -Math.sin(tiltAngle) * horizontal);
+                double offsetX = candidateOverhead.x - base.x;
+                double offsetZ = candidateOverhead.z - base.z;
+                if (Math.hypot(offsetX, offsetZ) <= discRadius + 0.05D) {
+                    landing = candidateLanding;
+                    overhead = candidateOverhead;
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) {
+                double tiltDegrees = 6.0D + rng.nextDouble() * (12.0D - 6.0D);
+                double tiltAngle = rng.nextDouble() * Math.PI * 2.0D;
+                double height = Math.max(1.2D, baseHeight);
+                double horizontal = Math.tan(Math.toRadians(tiltDegrees)) * height;
+                landing = base.add(0.0D, 0.04D, 0.0D);
+                overhead = landing.add(Math.cos(tiltAngle) * horizontal, height,
+                        Math.sin(tiltAngle) * horizontal);
+            }
+            int delay = i * 2 + rng.nextInt(2);
+            int seed = MYRIAD_SINGLE_SWORD_FLAG | ((i & 0xFF) << 16)
+                    | (rng.nextInt() & 0xFFFF);
+            drops.add(new MyriadSwordDrop(i, delay, landing, overhead, seed));
+        }
+        return List.copyOf(drops);
+    }
+
     // 12) MYRIAD_SWORDS
     private static void executeMyriadSwords(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
                                             float effScale, float dmgMult) {
         Vec3 ground = anchor;
         Vec3 arrayPos = ground.add(0.0D, 5.5D * effScale, 0.0D);
         double radius = Math.max(0.8D, ChordConfig.myriadSwordsRadius() * effScale);
+        double arrayRadius = Math.max(0.8D, Math.min(radius, 2.45D * effScale));
+        int fieldSeed = MYRIAD_FIELD_FLAG | (ctx.level.random.nextInt() & 0x1FFFFFFF);
         sendNodeFx(ctx, S2CChordFxPacket.FX_MYRIAD_SWORDS, ground, arrayPos, relic,
-                effScale, 30, ctx.level.random.nextInt());
+                effScale, 30, fieldSeed);
         playSound(ctx, ground, SoundEvents.AMETHYST_BLOCK_RESONATE, 0.55F, 1.2F);
+
+        List<MyriadSwordDrop> drops = planMyriadSwordDrops(ground, arrayPos, arrayRadius,
+                MYRIAD_SWORD_COUNT, ctx.level.random);
+        for (MyriadSwordDrop drop : drops) {
+            schedule(ctx, drop.delayTicks(), () -> {
+                if (!ctx.player.isAlive()) {
+                    return;
+                }
+                sendNodeFx(ctx, S2CChordFxPacket.FX_MYRIAD_SWORDS, drop.landing(),
+                        drop.overhead(), relic, effScale, 9, drop.seed());
+            });
+        }
 
         List<LivingEntity> recorded = new ArrayList<>();
         Set<Integer> recordedIds = new HashSet<>();
@@ -1499,7 +2097,7 @@ public final class ChordPipelineEngine {
     }
 
     private static boolean hasSealImmuneTag(LivingEntity entity) {
-        return entity != null && entity.getType().is(SEAL_IMMUNE_TAG);
+        return entity != null && entity.getType().is(sealImmuneTag());
     }
 
     // 19) HEAVENLY_TRIBULATION
@@ -1590,7 +2188,9 @@ public final class ChordPipelineEngine {
     private static void executeCrescentBlade(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
                                              float effScale, float dmgMult) {
         Vec3 start = anchor;
-        Vec3 dir = resolveHorizontalDirection(ctx, start, ctx.preferredTarget);
+        // v0.9.0 whitelist migration: crescent blade uses full 3D aim.
+        Vec3 dir = resolveAirBladeBasis(ctx, start, ctx.preferredTarget,
+                ChordAimPolicy.FULL_3D).forward;
         Vec3 end = start.add(dir.scale(ChordConfig.crescentBladeRange()));
         sendNodeFx(ctx, S2CChordFxPacket.FX_CRESCENT_BLADE, start, end, relic,
                 effScale, 15, ctx.level.random.nextInt());
@@ -2131,76 +2731,6 @@ public final class ChordPipelineEngine {
         }
     }
 
-    // 29) SKY_FRACTURE
-    private static void executeSkyFracture(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
-                                           float effScale, float dmgMult) {
-        Vec3 start = resolveCasterChestAnchor(ctx.player);
-        LivingEntity aimTarget = ctx.preferredTarget;
-        if (aimTarget != null && (!aimTarget.isAlive() || aimTarget instanceof Player)) {
-            aimTarget = null;
-        }
-        if (aimTarget == null) {
-            List<LivingEntity> nearby = findTargets(ctx, ctx.player.position(),
-                    Math.max(2.0D, ChordConfig.skyFractureSearchRange()));
-            if (!nearby.isEmpty()) {
-                aimTarget = nearby.get(0);
-            }
-        }
-        Vec3 aimCenter;
-        if (aimTarget != null) {
-            aimCenter = aimTarget.getBoundingBox().getCenter();
-        } else {
-            aimCenter = ctx.player.getEyePosition().add(ctx.player.getLookAngle().scale(10.0D));
-        }
-        sendNodeFx(ctx, S2CChordFxPacket.FX_SKY_FRACTURE, start, aimCenter, relic,
-                effScale, 18, ctx.level.random.nextInt());
-        playSound(ctx, start, SoundEvents.AMETHYST_BLOCK_CHIME, 0.65F, 1.7F);
-
-        final LivingEntity lockedTarget = aimTarget;
-        final Vec3 aim = aimCenter;
-        schedule(ctx, Math.max(0, ChordConfig.skyFractureDelayTicks()), () -> {
-            if (!ctx.player.isAlive()) {
-                return;
-            }
-            playSound(ctx, aim, SoundEvents.TRIDENT_THROW, 0.7F, 1.45F);
-            playSound(ctx, aim, SoundEvents.PLAYER_ATTACK_CRIT, 0.65F, 1.3F);
-            double radius = Math.max(0.4D, ChordConfig.skyFractureRadius() * effScale);
-            Map<Integer, LivingEntity> collected = new LinkedHashMap<>();
-            for (LivingEntity victim : findTargetsAlongSegment(ctx, start, aim, radius)) {
-                collected.putIfAbsent(victim.getId(), victim);
-            }
-            if (lockedTarget != null && lockedTarget.isAlive()
-                    && !collected.containsKey(lockedTarget.getId())) {
-                collected.put(lockedTarget.getId(), lockedTarget);
-            }
-            List<LivingEntity> victims = new ArrayList<>(collected.values());
-            float damage = ctx.baseDamage * (float) ChordConfig.skyFractureDamageMultiplier()
-                    * effScale * dmgMult;
-            for (LivingEntity victim : victims) {
-                dealChordDamage(ctx, victim, damage);
-            }
-            LivingEntity primary = choosePrimaryTarget(ctx, victims);
-            if (primary == null && lockedTarget != null && lockedTarget.isAlive()) {
-                primary = lockedTarget;
-            }
-            Vec3 primaryPos = primary != null ? primary.getBoundingBox().getCenter() : aim;
-            continuePrimary(ctx, relic, primaryPos, aim, ctx.scale * 0.85F, primary);
-            int secondaryIndex = 0;
-            int maxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
-            for (LivingEntity victim : victims) {
-                if (victim == primary) {
-                    continue;
-                }
-                if (secondaryIndex >= maxSecondary) {
-                    break;
-                }
-                secondaryIndex++;
-                continueSecondary(ctx, relic, victim.getBoundingBox().getCenter(), aim,
-                        ctx.scale * 0.85F, victim, secondaryIndex);
-            }
-        });
-    }
-
     // 30) ETHEREAL_BLADES
     private static void executeEtherealBlades(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
                                               float effScale, float dmgMult) {
@@ -2296,6 +2826,2493 @@ public final class ChordPipelineEngine {
                 });
             });
         }
+    }
+
+    // ------------------------------------------------------------------
+    // v0.6.0 "Blades & Domains" relic implementations + support systems
+    // ------------------------------------------------------------------
+
+    // 31) SEVERED_COURT
+    private static void executeSeveredCourt(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                            float effScale, float dmgMult) {
+        // Passive while passed in a normal chain: later blade relics get a mild 1.10x boost.
+        float passive = (float) ChordConfig.severedCourtPassiveBladeMultiplier();
+        ctx.bladeDamageMultiplier = Math.max(ctx.bladeDamageMultiplier, passive);
+
+        // Cast a crisp pure-white severed-string slash along the player's look direction.
+        Vec3 start = resolveCasterChestAnchor(ctx.player);
+        Vec3 dir = resolveLookDirection(ctx.player);
+        double range = 11.0D;
+        Vec3 end = start.add(dir.scale(range));
+        int whiteSlashSeed = ctx.level.random.nextInt() & ~1;
+        S2CChordFxPacket fx = new S2CChordFxPacket(
+                S2CChordFxPacket.FX_SEVERED_COURT_SLASH,
+                start.x, start.y, start.z,
+                end.x, end.y, end.z,
+                0xFFFFFF, 0xDCEEFF,
+                (byte) relic.domain().ordinal(), (byte) ctx.inheritedDomainOrdinal,
+                effScale, 12, whiteSlashSeed);
+        ChordNetwork.sendFxNearby(ctx.level, start, fx);
+        playSound(ctx, start, SoundEvents.PLAYER_ATTACK_SWEEP, 0.85F, 1.55F);
+        playSound(ctx, start, SoundEvents.AMETHYST_BLOCK_CHIME, 0.55F, 1.85F);
+
+        double corridorRadius = Math.max(0.45D, 0.85D * effScale);
+        List<LivingEntity> victims = findTargetsAlongSegment(ctx, start, end, corridorRadius);
+        float slashDamage = ctx.baseDamage * 0.65F * effScale * dmgMult;
+        for (LivingEntity victim : victims) {
+            dealChordDamage(ctx, victim, slashDamage);
+        }
+
+        LivingEntity primary = choosePrimaryTarget(ctx, victims);
+        Vec3 primaryPos = primary != null ? primary.getBoundingBox().getCenter()
+                : (ctx.depth == 0 ? end : anchor);
+        continuePrimary(ctx, relic, primaryPos, start, ctx.scale * 0.90F, primary);
+        int secondaryIndex = 0;
+        int maxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+        for (LivingEntity victim : victims) {
+            if (victim == primary) {
+                continue;
+            }
+            if (secondaryIndex >= maxSecondary) {
+                break;
+            }
+            secondaryIndex++;
+            continueSecondary(ctx, relic, victim.getBoundingBox().getCenter(), start,
+                    ctx.scale * 0.90F, victim, secondaryIndex);
+        }
+    }
+
+    // 32) HOLLOW_SPINDLE
+    private static void executeHollowSpindle(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                             float effScale, float dmgMult) {
+        if (ctx.forbidSpindleCharge) {
+            continuePrimary(ctx, relic, anchor, anchor, ctx.scale, ctx.preferredTarget);
+            return;
+        }
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx,
+                ctx.scale, ctx.procMult,
+                inheritedColor, relic.domain().ordinal(), true, true,
+                ctx.forbidRevenantInfect);
+        ChordSpindleManager.ensureCore(ctx.player, ticket, serverTick);
+        continuePrimary(ctx, relic, anchor, anchor, ctx.scale, ctx.preferredTarget);
+    }
+
+    // 33) RIME_CLEAVE
+    private static void executeRimeCleave(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                          float effScale, float dmgMult) {
+        Vec3 start = resolveCasterChestAnchor(ctx.player);
+        // v0.9.0 whitelist migration: rime cleave uses full 3D aim.
+        Vec3 dir = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D).forward;
+        Vec3 end = start.add(dir.scale(ChordConfig.rimeCleaveRange()));
+        sendNodeFx(ctx, S2CChordFxPacket.FX_RIME_CLEAVE, start, end, relic,
+                effScale, 18, ctx.level.random.nextInt());
+        playSound(ctx, start, SoundEvents.PLAYER_ATTACK_SWEEP, 0.85F, 1.25F);
+        playSound(ctx, start, SoundEvents.AMETHYST_BLOCK_CHIME, 0.65F, 1.55F);
+        playSound(ctx, start, SoundEvents.GLASS_BREAK, 0.35F, 1.7F);
+
+        double corridorRadius = Math.max(0.3D, ChordConfig.rimeCleaveRadius() * effScale);
+        List<LivingEntity> firstVictims = findTargetsAlongSegment(ctx, start, end, corridorRadius);
+        float firstDamage = ctx.baseDamage * (float) ChordConfig.rimeCleaveDamageMultiplier()
+                * effScale * dmgMult;
+        int slowTicks = Math.max(0, ChordConfig.rimeCleaveSlowTicks());
+        for (LivingEntity victim : firstVictims) {
+            dealChordDamage(ctx, victim, firstDamage);
+            if (victim.isAlive() && slowTicks > 0) {
+                applyControlWithCap(ctx, victim, MobEffects.MOVEMENT_SLOWDOWN, slowTicks, 1);
+            }
+        }
+        final List<LivingEntity> recordedFirst = new ArrayList<>(firstVictims);
+        schedule(ctx, Math.max(1, ChordConfig.rimeCleaveDelayTicks()), () -> {
+            if (!ctx.player.isAlive()) {
+                return;
+            }
+            playSound(ctx, end, SoundEvents.GLASS_BREAK, 0.75F, 1.35F);
+            playSound(ctx, end, SoundEvents.AMETHYST_CLUSTER_BREAK, 0.7F, 1.45F);
+            List<LivingEntity> burstVictims = findTargetsAlongSegment(ctx, start, end, corridorRadius);
+            float secondDamage = ctx.baseDamage * (float) ChordConfig.rimeCleaveSecondDamageMultiplier()
+                    * effScale * dmgMult;
+            for (LivingEntity victim : burstVictims) {
+                dealChordDamage(ctx, victim, secondDamage);
+            }
+            Map<Integer, LivingEntity> pooled = new LinkedHashMap<>();
+            for (LivingEntity victim : recordedFirst) {
+                if (victim != null && victim.isAlive()) {
+                    pooled.putIfAbsent(victim.getId(), victim);
+                }
+            }
+            for (LivingEntity victim : burstVictims) {
+                if (victim != null && victim.isAlive()) {
+                    pooled.putIfAbsent(victim.getId(), victim);
+                }
+            }
+            List<LivingEntity> allVictims = new ArrayList<>(pooled.values());
+            LivingEntity primary = choosePrimaryTarget(ctx, allVictims);
+            Vec3 primaryPos = primary != null ? primary.getBoundingBox().getCenter() : end;
+            continuePrimary(ctx, relic, primaryPos, end, ctx.scale * 0.86F, primary);
+            int secondaryIndex = 0;
+            int maxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+            for (LivingEntity victim : allVictims) {
+                if (victim == primary) {
+                    continue;
+                }
+                if (secondaryIndex >= maxSecondary) {
+                    break;
+                }
+                secondaryIndex++;
+                continueSecondary(ctx, relic, victim.getBoundingBox().getCenter(), end,
+                        ctx.scale * 0.86F, victim, secondaryIndex);
+            }
+        });
+    }
+
+    // 34) CRIMSON_BRAND
+    /**
+     * Crimson Brand FX seed convention: high 8 bits = stack count (1..max), low 24 bits =
+     * victim entity id so the client can keep each mark attached to its target.
+     */
+    public static int crimsonBrandFxSeed(int targetId, int stacks) {
+        return ((Math.max(0, stacks) & 0xFF) << 24) | (targetId & 0xFFFFFF);
+    }
+
+    private static void executeCrimsonBrand(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                            float effScale, float dmgMult) {
+        Vec3 start = resolveCasterChestAnchor(ctx.player);
+        Vec3 dir = resolveLookDirection(ctx.player);
+        Vec3 end = start.add(dir.scale(ChordConfig.crimsonBrandRange()));
+        double corridorRadius = Math.max(0.3D, ChordConfig.crimsonBrandRadius() * effScale);
+        List<LivingEntity> victims = findTargetsAlongSegment(ctx, start, end, corridorRadius);
+        float slashDamage = ctx.baseDamage * (float) ChordConfig.crimsonBrandDamageMultiplier()
+                * effScale * dmgMult;
+        int maxStacks = Math.max(1, ChordConfig.crimsonBrandMaxStacks());
+        boolean burstTriggered = false;
+        for (LivingEntity victim : victims) {
+            dealChordDamage(ctx, victim, slashDamage);
+            if (!victim.isAlive()) {
+                CRIMSON_BRANDS.remove(victim.getId());
+                continue;
+            }
+            int stacks = addCrimsonBrandStack(ctx.player, victim, ctx.baseDamage);
+            Vec3 markCenter = victim.getBoundingBox().getCenter();
+            int stackFxSeed = crimsonBrandFxSeed(victim.getId(), stacks);
+            sendNodeFx(ctx, S2CChordFxPacket.FX_CRIMSON_BRAND_SLASH, markCenter,
+                    markCenter, relic, effScale, 14, stackFxSeed);
+            if (stacks >= maxStacks) {
+                burstTriggered = true;
+                performCrimsonBrandBurst(ctx, relic, victim, effScale, dmgMult);
+            }
+        }
+        sendNodeFx(ctx, S2CChordFxPacket.FX_CRIMSON_BRAND_SLASH, start, end, relic,
+                effScale, 14, 0);
+        playSound(ctx, start, SoundEvents.PLAYER_ATTACK_CRIT, 0.8F, 0.95F);
+        playSound(ctx, start, SoundEvents.TRIDENT_THROW, 0.55F, 0.85F);
+        if (burstTriggered) {
+            ctx.nextBonusDamageMultiplier = Math.max(ctx.nextBonusDamageMultiplier,
+                    (float) ChordConfig.crimsonBrandBonusMultiplier());
+        }
+        LivingEntity primary = choosePrimaryTarget(ctx, victims);
+        Vec3 primaryPos = primary != null ? primary.getBoundingBox().getCenter() : end;
+        continuePrimary(ctx, relic, primaryPos, end, ctx.scale * 0.86F, primary);
+        int secondaryIndex = 0;
+        int maxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+        for (LivingEntity victim : victims) {
+            if (victim == primary) {
+                continue;
+            }
+            if (secondaryIndex >= maxSecondary) {
+                break;
+            }
+            secondaryIndex++;
+            continueSecondary(ctx, relic, victim.getBoundingBox().getCenter(), end,
+                    ctx.scale * 0.86F, victim, secondaryIndex);
+        }
+    }
+
+    private static int addCrimsonBrandStack(ServerPlayer owner, LivingEntity target, float baseDamage) {
+        long duration = Math.max(20, ChordConfig.crimsonBrandDurationTicks());
+        long expireTick = serverTick + duration;
+        int bleedInterval = Math.max(5, ChordConfig.crimsonBrandBleedIntervalTicks());
+        CrimsonBrandState state = CRIMSON_BRANDS.get(target.getId());
+        if (state == null || state.target != target || serverTick >= state.expireTick) {
+            state = new CrimsonBrandState(target, owner, 0, expireTick, serverTick + bleedInterval, baseDamage);
+            CRIMSON_BRANDS.put(target.getId(), state);
+        } else {
+            state.owner = owner;
+            state.expireTick = expireTick;
+            state.baseDamage = baseDamage;
+        }
+        state.stacks++;
+        return state.stacks;
+    }
+
+    private static void performCrimsonBrandBurst(ChainContext ctx, ChordRelicType relic, LivingEntity target,
+                                                 float effScale, float dmgMult) {
+        CRIMSON_BRANDS.remove(target.getId());
+        Vec3 center = target.getBoundingBox().getCenter();
+        int burstStacks = Math.max(1, ChordConfig.crimsonBrandMaxStacks());
+        int burstSeed = crimsonBrandFxSeed(target.getId(), burstStacks);
+        sendNodeFx(ctx, S2CChordFxPacket.FX_CRIMSON_BRAND_BURST, center, center, relic,
+                effScale, 18, burstSeed);
+        playSound(ctx, center, SoundEvents.GENERIC_EXPLODE, 0.55F, 1.25F);
+        playSound(ctx, center, SoundEvents.AMETHYST_CLUSTER_BREAK, 0.75F, 0.9F);
+        float burstDamage = ctx.baseDamage * (float) ChordConfig.crimsonBrandBurstDamageMultiplier()
+                * effScale * dmgMult;
+        float missingHealth = Math.max(0.0F, target.getMaxHealth() - target.getHealth());
+        double lostHealthBonus = Math.min(ChordConfig.crimsonBrandBurstLostHealthCap(),
+                missingHealth * ChordConfig.crimsonBrandBurstLostHealthRatio());
+        burstDamage += (float) Math.max(0.0D, lostHealthBonus);
+        dealChordDamage(ctx, target, burstDamage);
+    }
+
+    private static void tickCrimsonBrands() {
+        if (CRIMSON_BRANDS.isEmpty()) {
+            return;
+        }
+        Iterator<Map.Entry<Integer, CrimsonBrandState>> iterator = CRIMSON_BRANDS.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<Integer, CrimsonBrandState> entry = iterator.next();
+            CrimsonBrandState state = entry.getValue();
+            if (state == null || state.target == null || !state.target.isAlive()
+                    || serverTick >= state.expireTick) {
+                iterator.remove();
+                continue;
+            }
+            if (serverTick >= state.nextBleedTick) {
+                state.nextBleedTick = serverTick + Math.max(5, ChordConfig.crimsonBrandBleedIntervalTicks());
+                float bleedDamage = state.baseDamage
+                        * (float) ChordConfig.crimsonBrandBleedDamageMultiplier();
+                applyBleedDamage(state.owner, state.target, bleedDamage);
+            }
+        }
+    }
+
+    private static void applyBleedDamage(@Nullable ServerPlayer owner, LivingEntity target, float amount) {
+        if (target == null || !target.isAlive() || amount <= 0.0F) {
+            return;
+        }
+        boolean previous = IN_CHORD_DAMAGE.get();
+        IN_CHORD_DAMAGE.set(Boolean.TRUE);
+        try {
+            target.invulnerableTime = 0;
+            float finalAmount = amount * (float) ChordConfig.globalDamageMultiplier();
+            if (owner != null && owner.level() instanceof ServerLevel level) {
+                target.hurt(level.damageSources().indirectMagic(owner, owner), finalAmount);
+            } else {
+                target.hurt(target.level().damageSources().magic(), finalAmount);
+            }
+        } catch (Throwable t) {
+            ChordMod.LOGGER.warn("[Chord] Crimson Brand bleed failed: {}", t.toString());
+        } finally {
+            IN_CHORD_DAMAGE.set(previous);
+        }
+    }
+
+    // 35) VERDANT_GALE
+    private static void executeVerdantGale(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                           float effScale, float dmgMult) {
+        Vec3 start = resolveCasterChestAnchor(ctx.player);
+        // v0.9.0 whitelist migration: verdant gale uses full 3D aim.
+        Vec3 dir = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D).forward;
+        Vec3 end = start.add(dir.scale(ChordConfig.verdantGaleRange()));
+        sendNodeFx(ctx, S2CChordFxPacket.FX_VERDANT_GALE, start, end, relic,
+                effScale, 22, ctx.level.random.nextInt());
+        playSound(ctx, start, SoundEvents.PLAYER_ATTACK_SWEEP, 0.75F, 1.35F);
+        playSound(ctx, start, SoundEvents.AMETHYST_BLOCK_CHIME, 0.55F, 1.45F);
+
+        double corridorRadius = Math.max(0.3D, ChordConfig.verdantGaleRadius() * effScale);
+        List<LivingEntity> pierced = findTargetsAlongSegment(ctx, start, end, corridorRadius);
+        float flyDamage = ctx.baseDamage * (float) ChordConfig.verdantGaleDamageMultiplier()
+                * effScale * dmgMult;
+        int poisonTicks = Math.max(0, ChordConfig.verdantGalePoisonTicks());
+        Map<Integer, LivingEntity> recorded = new LinkedHashMap<>();
+        for (LivingEntity victim : pierced) {
+            dealChordDamage(ctx, victim, flyDamage);
+            if (victim.isAlive() && poisonTicks > 0) {
+                victim.addEffect(new MobEffectInstance(MobEffects.POISON, poisonTicks, 0),
+                        ctx.player);
+            }
+            if (victim.isAlive()) {
+                recorded.putIfAbsent(victim.getId(), victim);
+            }
+        }
+        // Pierce stage relays once; the end-point double spin also relays once below.
+        List<LivingEntity> piercedList = new ArrayList<>(recorded.values());
+        LivingEntity piercedPrimary = choosePrimaryTarget(ctx, piercedList);
+        Vec3 piercedPos = piercedPrimary != null ? piercedPrimary.getBoundingBox().getCenter() : end;
+        continuePrimary(ctx, relic, piercedPos, end, ctx.scale * 0.85F, piercedPrimary);
+        int piercedSecondaryIndex = 0;
+        int piercedMaxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+        for (LivingEntity victim : piercedList) {
+            if (victim == piercedPrimary) {
+                continue;
+            }
+            if (piercedSecondaryIndex >= piercedMaxSecondary) {
+                break;
+            }
+            piercedSecondaryIndex++;
+            continueSecondary(ctx, relic, victim.getBoundingBox().getCenter(), end,
+                    ctx.scale * 0.85F, victim, piercedSecondaryIndex);
+        }
+        int firstDelay = Math.max(1, ChordConfig.verdantGaleFirstSpinDelayTicks());
+        int secondDelay = Math.max(firstDelay, ChordConfig.verdantGaleSecondSpinDelayTicks());
+        double spinRadius = Math.max(0.5D, ChordConfig.verdantGaleSpinRadius() * effScale);
+        float spinDamage = ctx.baseDamage * (float) ChordConfig.verdantGaleSpinDamageMultiplier()
+                * effScale * dmgMult;
+        schedule(ctx, firstDelay, () -> {
+            if (!ctx.player.isAlive()) {
+                return;
+            }
+            playSound(ctx, end, SoundEvents.TRIDENT_RIPTIDE_1, 0.5F, 1.45F);
+            for (LivingEntity victim : findTargets(ctx, end, spinRadius)) {
+                dealChordDamage(ctx, victim, spinDamage);
+                if (victim.isAlive()) {
+                    recorded.putIfAbsent(victim.getId(), victim);
+                }
+            }
+        });
+        schedule(ctx, secondDelay, () -> {
+            if (!ctx.player.isAlive()) {
+                return;
+            }
+            playSound(ctx, end, SoundEvents.TRIDENT_RIPTIDE_2, 0.55F, 1.6F);
+            for (LivingEntity victim : findTargets(ctx, end, spinRadius)) {
+                dealChordDamage(ctx, victim, spinDamage);
+                if (victim.isAlive()) {
+                    recorded.putIfAbsent(victim.getId(), victim);
+                }
+            }
+            List<LivingEntity> recordedList = new ArrayList<>(recorded.values());
+            LivingEntity primary = choosePrimaryTarget(ctx, recordedList);
+            Vec3 primaryPos = primary != null ? primary.getBoundingBox().getCenter() : end;
+            continuePrimary(ctx, relic, primaryPos, end, ctx.scale * 0.85F, primary);
+            int secondaryIndex = 0;
+            int maxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+            for (LivingEntity victim : recordedList) {
+                if (victim == primary) {
+                    continue;
+                }
+                if (secondaryIndex >= maxSecondary) {
+                    break;
+                }
+                secondaryIndex++;
+                continueSecondary(ctx, relic, victim.getBoundingBox().getCenter(), end,
+                        ctx.scale * 0.85F, victim, secondaryIndex);
+            }
+        });
+    }
+
+    // 36) STARLIGHT_FLURRY
+    private static void executeStarlightFlurry(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                               float effScale, float dmgMult) {
+        boolean leader = ctx.depth == 0;
+        Vec3 leaderEye = ctx.player.getEyePosition();
+        Vec3 leaderLook = resolveLookDirection(ctx.player);
+        double leaderRange = Math.max(1.0D, ChordConfig.starlightFlurryLeaderRange());
+        double coneDegrees = Math.max(10.0D, ChordConfig.starlightFlurryLeaderConeDegrees());
+        LivingEntity relayTarget = !leader && ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+        Vec3 center;
+        if (leader) {
+            center = leaderEye.add(leaderLook.scale(leaderRange * 0.5D));
+        } else if (relayTarget != null) {
+            center = relayTarget.getBoundingBox().getCenter();
+        } else {
+            center = ctx.pos;
+        }
+        double relayRadius = Math.max(0.8D, ChordConfig.starlightFlurryRelayRadius() * effScale);
+        Vec3 fxFrom = leader ? resolveCasterChestAnchor(ctx.player) : center;
+        Vec3 fxTo = leader ? leaderEye.add(leaderLook.scale(leaderRange)) : center;
+        int seed = ((leader ? 0 : 1) << 16) | (ctx.level.random.nextInt() & 0xFFFF);
+        sendNodeFx(ctx, S2CChordFxPacket.FX_STARLIGHT_FLURRY, fxFrom, fxTo, relic,
+                effScale, 18, seed);
+        playSound(ctx, fxFrom, SoundEvents.AMETHYST_BLOCK_CHIME, 0.65F, 1.75F);
+        playSound(ctx, fxFrom, SoundEvents.EXPERIENCE_ORB_PICKUP, 0.4F, 1.85F);
+
+        int interval = Math.max(1, ChordConfig.starlightFlurryClusterIntervalTicks());
+        int[] clusterDelays = {0, interval, interval * 2};
+        for (int i = 0; i < clusterDelays.length; i++) {
+            final int clusterIndex = i;
+            final int delay = clusterDelays[i];
+            schedule(ctx, delay, () -> {
+                if (!ctx.player.isAlive()) {
+                    return;
+                }
+                List<LivingEntity> victims = leader
+                        ? findLeaderConeTargets(ctx, leaderEye, leaderLook, leaderRange, coneDegrees)
+                        : findTargets(ctx, center, relayRadius);
+                float harmonic = 1.0F / (float) Math.sqrt(clusterIndex + 1.0D);
+                float clusterDamage = ctx.baseDamage
+                        * (float) ChordConfig.starlightFlurryDamageMultiplier()
+                        * effScale * dmgMult * harmonic;
+                for (LivingEntity victim : victims) {
+                    dealStarlightFlurryDamage(ctx, victim, clusterDamage);
+                }
+                LivingEntity primary = choosePrimaryTarget(ctx, victims);
+                Vec3 nextPos = primary != null ? primary.getBoundingBox().getCenter() : center;
+                if (clusterIndex == 0) {
+                    continuePrimary(ctx, relic, nextPos, center, ctx.scale * 0.82F, primary);
+                } else {
+                    continueSecondary(ctx, relic, nextPos, center, ctx.scale * 0.82F, primary, clusterIndex);
+                }
+            });
+        }
+    }
+
+    private static List<LivingEntity> findLeaderConeTargets(ChainContext ctx, Vec3 eye, Vec3 look,
+                                                             double range, double coneDegrees) {
+        double r = Math.max(0.5D, range);
+        AABB box = new AABB(eye.x - r, eye.y - r, eye.z - r, eye.x + r, eye.y + r, eye.z + r);
+        double cosHalf = Math.cos(Math.toRadians(Math.max(5.0D, coneDegrees) * 0.5D));
+        List<LivingEntity> result = new ArrayList<>();
+        for (LivingEntity entity : ctx.level.getEntitiesOfClass(LivingEntity.class, box,
+                e -> isValidTarget(ctx, e))) {
+            Vec3 delta = entity.getBoundingBox().getCenter().subtract(eye);
+            double distance = delta.length();
+            if (distance <= 0.05D || distance > r) {
+                continue;
+            }
+            if (look.dot(delta.scale(1.0D / distance)) >= cosHalf) {
+                result.add(entity);
+            }
+        }
+        result.sort(Comparator.comparingDouble(e -> e.position().distanceToSqr(ctx.player.position())));
+        return result;
+    }
+
+    /**
+     * Starlight Flurry damage: uses {@code damageSources().magic()} at 0 / 6 / 12 tick clusters
+     * and never crudely clears the target's global {@code invulnerableTime} to zero.
+     */
+    private static boolean dealStarlightFlurryDamage(ChainContext ctx, LivingEntity target, float amount) {
+        if (target == null || amount <= 0.0F || !target.isAlive()) {
+            return false;
+        }
+        int targetId = target.getId();
+        int priorHits = ctx.run.hitCounts.getOrDefault(targetId, 0);
+        float repeatScale = Math.max(
+                (float) ChordConfig.repeatHitFloor(),
+                (float) Math.pow(ChordConfig.repeatHitDecay(), priorHits));
+        ctx.run.hitCounts.put(targetId, priorHits + 1);
+        float finalAmount = amount * ctx.procMult * repeatScale
+                * (float) ChordConfig.globalDamageMultiplier();
+        boolean previous = IN_CHORD_DAMAGE.get();
+        boolean hit = false;
+        IN_CHORD_DAMAGE.set(Boolean.TRUE);
+        try {
+            // Safe low-interval settlement: avoid zeroing the full invulnerability window.
+            if (target.invulnerableTime > 10) {
+                target.invulnerableTime = 10;
+            }
+            hit = target.hurt(ctx.level.damageSources().magic(), finalAmount);
+        } catch (Throwable t) {
+            ChordMod.LOGGER.warn("[Chord] Starlight Flurry damage failed: {}", t.toString());
+        } finally {
+            IN_CHORD_DAMAGE.set(previous);
+        }
+        if (hit) {
+            if (ctx.run.airSwingGateBlocked && ctx.source == TriggerSource.AIR_SWING && ctx.depth == 0) {
+                releaseAirSwingFirstHit(ctx);
+            } else {
+                ChordSpindleManager.onDerivedHit(ctx.player, ctx.rootAttackId, ctx.source,
+                        ctx.forbidSpindleCharge, serverTick);
+            }
+        }
+        return hit;
+    }
+
+    // 37) CHROMA_SABER
+    private static final int[][] CHROMA_PALETTE = {
+            {0x00F0FF, 0x7CFFF2}, // 电光青
+            {0xFF3BD4, 0xFFB3F0}, // 霓虹粉
+            {0x9D4DFF, 0xE1B3FF}, // 赛博紫
+            {0xFFE45C, 0xFFF9C2}, // 镭射金
+            {0x3CFF8A, 0xB8FFD4}, // 激光翠
+            {0xFF3B3B, 0xFFB36B}  // 炽热红
+    };
+
+    private static void executeChromaSaber(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                           float effScale, float dmgMult) {
+        UUID playerId = ctx.player.getUUID();
+        int paletteIndex = Math.floorMod(CHROMA_COUNTERS.getOrDefault(playerId, 0), CHROMA_PALETTE.length);
+        CHROMA_COUNTERS.put(playerId, paletteIndex + 1);
+        int neonPrimary = CHROMA_PALETTE[paletteIndex][0];
+        int neonSecondary = CHROMA_PALETTE[paletteIndex][1];
+
+        Vec3 from = resolveCasterChestAnchor(ctx.player);
+        Vec3 look = resolveLookDirection(ctx.player);
+        Vec3 to = from.add(look.scale(3.5D * Math.max(0.5F, effScale)));
+        int tiltSeed = ctx.level.random.nextInt();
+        S2CChordFxPacket packet = new S2CChordFxPacket(
+                S2CChordFxPacket.FX_CHROMA_SABER,
+                from.x, from.y, from.z,
+                to.x, to.y, to.z,
+                neonPrimary, neonSecondary,
+                (byte) relic.domain().ordinal(), (byte) ctx.inheritedDomainOrdinal,
+                effScale, 10, tiltSeed);
+        ChordNetwork.sendFxNearby(ctx.level, from, packet);
+        playSound(ctx, from, SoundEvents.PLAYER_ATTACK_SWEEP, 0.85F, 1.75F);
+        playSound(ctx, from, SoundEvents.AMETHYST_BLOCK_CHIME, 0.55F, 1.95F);
+        playSound(ctx, from, SoundEvents.EXPERIENCE_ORB_PICKUP, 0.35F, 1.85F);
+
+        double range = Math.max(1.0D, ChordConfig.chromaSaberRange() * effScale);
+        double arcDegrees = Math.max(10.0D, ChordConfig.chromaSaberArcDegrees());
+        double cosHalf = Math.cos(Math.toRadians(arcDegrees * 0.5D));
+        Vec3 horizontalLook = new Vec3(look.x, 0.0D, look.z);
+        if (horizontalLook.lengthSqr() < 1.0E-4D) {
+            horizontalLook = new Vec3(0.0D, 0.0D, 1.0D);
+        } else {
+            horizontalLook = horizontalLook.normalize();
+        }
+        AABB box = ctx.player.getBoundingBox().inflate(range, 1.5D, range);
+        List<LivingEntity> victims = new ArrayList<>();
+        for (LivingEntity candidate : ctx.level.getEntitiesOfClass(LivingEntity.class, box,
+                e -> isValidTarget(ctx, e))) {
+            Vec3 center = candidate.getBoundingBox().getCenter();
+            Vec3 delta = center.subtract(from);
+            Vec3 horizontal = new Vec3(delta.x, 0.0D, delta.z);
+            double distance = horizontal.length();
+            if (distance > range || Math.abs(center.y - from.y) > 2.2D) {
+                continue;
+            }
+            if (distance > 0.1D && horizontalLook.dot(horizontal.scale(1.0D / distance)) < cosHalf) {
+                continue;
+            }
+            victims.add(candidate);
+        }
+        victims.sort(Comparator.comparingDouble(e -> e.position().distanceToSqr(from)));
+        float damage = ctx.baseDamage * (float) ChordConfig.chromaSaberDamageMultiplier()
+                * effScale * dmgMult;
+        for (LivingEntity victim : victims) {
+            dealChordDamage(ctx, victim, damage);
+        }
+        // Force this swing's chosen neon main color onto the entire downstream chain.
+        ctx.overrideInheritedColor = neonPrimary;
+        LivingEntity primary = choosePrimaryTarget(ctx, victims);
+        Vec3 primaryPos = primary != null ? primary.getBoundingBox().getCenter() : to;
+        continuePrimary(ctx, relic, primaryPos, to, ctx.scale * 0.86F, primary);
+        int secondaryIndex = 0;
+        int maxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+        for (LivingEntity victim : victims) {
+            if (victim == primary) {
+                continue;
+            }
+            if (secondaryIndex >= maxSecondary) {
+                break;
+            }
+            secondaryIndex++;
+            continueSecondary(ctx, relic, victim.getBoundingBox().getCenter(), to,
+                    ctx.scale * 0.86F, victim, secondaryIndex);
+        }
+    }
+
+    // 38) UMBRAL_QUARTET
+    private static void executeUmbralQuartet(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                             float effScale, float dmgMult) {
+        Vec3 center;
+        if (ctx.depth == 0) {
+            center = ctx.player.position().add(0.0D, 0.9D, 0.0D);
+        } else {
+            LivingEntity ref = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                    && !(ctx.preferredTarget instanceof Player)
+                    ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+            center = ref != null ? ref.position().add(0.0D, 0.9D, 0.0D) : anchor;
+        }
+        double radius = Math.max(1.0D, ChordConfig.umbralQuartetRadius() * effScale);
+        int seed = ctx.level.random.nextInt();
+        S2CChordFxPacket packet = new S2CChordFxPacket(
+                S2CChordFxPacket.FX_UMBRAL_QUARTET,
+                center.x, center.y, center.z,
+                center.x, center.y, center.z,
+                relic.primaryColor(), relic.secondaryColor(),
+                (byte) relic.domain().ordinal(), (byte) ctx.inheritedDomainOrdinal,
+                (float) radius, 16, seed);
+        ChordNetwork.sendFxNearby(ctx.level, center, packet);
+        playSound(ctx, center, SoundEvents.ANVIL_LAND, 0.35F, 0.7F);
+        playSound(ctx, center, SoundEvents.AMETHYST_BLOCK_RESONATE, 0.7F, 0.85F);
+        playSound(ctx, center, SoundEvents.PLAYER_ATTACK_SWEEP, 0.7F, 1.15F);
+
+        List<LivingEntity> victims = findTargets(ctx, center, radius);
+        float combinedDamage = ctx.baseDamage * (float) ChordConfig.umbralQuartetDamageMultiplier()
+                * effScale * dmgMult;
+        // One combined hurt() per target: never four separate hurts (avoids boss reflect stacking).
+        for (LivingEntity victim : victims) {
+            dealChordDamage(ctx, victim, combinedDamage);
+        }
+        LivingEntity primary = choosePrimaryTarget(ctx, victims);
+        Vec3 primaryPos = primary != null ? primary.getBoundingBox().getCenter() : center;
+        continuePrimary(ctx, relic, primaryPos, center, ctx.scale * 0.85F, primary);
+        int secondaryIndex = 0;
+        int maxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+        for (LivingEntity victim : victims) {
+            if (victim == primary) {
+                continue;
+            }
+            if (secondaryIndex >= maxSecondary) {
+                break;
+            }
+            secondaryIndex++;
+            continueSecondary(ctx, relic, victim.getBoundingBox().getCenter(), center,
+                    ctx.scale * 0.85F, victim, secondaryIndex);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // v0.6.0 air swing, domain helpers, spindle release
+    // ------------------------------------------------------------------
+
+    // ------------------------------------------------------------------
+    // v0.7.0 "万灵与兽潮" relic implementations (39..45)
+    // ------------------------------------------------------------------
+
+    @Nullable
+    private static LivingEntity findPreferredOrNearest(ChainContext ctx, Vec3 center, double radius) {
+        if (ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                && !(ctx.preferredTarget instanceof Player)) {
+            return ctx.preferredTarget;
+        }
+        List<LivingEntity> targets = findTargets(ctx, center, radius);
+        return targets.isEmpty() ? null : targets.get(0);
+    }
+
+    // 39) SPORE_LANTERN
+    private static void executeSporeLantern(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                            float effScale, float dmgMult) {
+        LivingEntity target = findPreferredOrNearest(ctx, anchor, 12.0D);
+        Vec3 targetPos = target != null ? target.getBoundingBox().getCenter() : anchor;
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx,
+                ctx.scale * (float) ChordConfig.sporeLanternChainScale(),
+                ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                true, true, ctx.forbidRevenantInfect);
+        ChordEcosystemManager.onSporeLanternTrigger(ctx.player, target, targetPos,
+                effScale, dmgMult, ctx.baseDamage, ticket);
+        continuePrimary(ctx, relic, targetPos, anchor, ctx.scale * 0.90F, target);
+    }
+
+    // 40) GRAVE_PACT
+    private static void executeGravePact(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                         float effScale, float dmgMult) {
+        LivingEntity target = findPreferredOrNearest(ctx, anchor, 12.0D);
+        if (target == null) {
+            continuePrimary(ctx, relic, anchor, anchor, ctx.scale * 0.88F, null);
+            return;
+        }
+        Vec3 targetPos = target.getBoundingBox().getCenter();
+        float clawDamage = ctx.baseDamage * (float) ChordConfig.gravePactClawDamageMultiplier()
+                * effScale * dmgMult;
+        dealChordDamage(ctx, target, clawDamage);
+        if (target.isAlive() && !ctx.forbidRevenantInfect) {
+            ChordChainTicket ticket = issueTicketForCurrentSlot(ctx,
+                    (float) ChordConfig.gravePactServantChainScale(), 1.0F,
+                    ChordRelicType.GRAVE_PACT.primaryColor(),
+                    ChordRelicType.GRAVE_PACT.domain().ordinal(),
+                    true, true, true);
+            ChordRevenantManager.onGravePactHit(ctx.player, target, effScale, dmgMult,
+                    ctx.baseDamage, ticket);
+        }
+        Vec3 nextPos = target.isAlive() ? target.getBoundingBox().getCenter() : targetPos;
+        LivingEntity nextTarget = target.isAlive() ? target : null;
+        continuePrimary(ctx, relic, nextPos, targetPos, ctx.scale * 0.88F, nextTarget);
+    }
+
+    // 41) ABYSSAL_TENDRIL
+    private static void executeAbyssalTendril(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                              float effScale, float dmgMult) {
+        LivingEntity target = findPreferredOrNearest(ctx, anchor, 12.0D);
+        if (target == null) {
+            continuePrimary(ctx, relic, anchor, anchor, ctx.scale * 0.86F, null);
+            return;
+        }
+        Vec3 targetCenter = target.getBoundingBox().getCenter();
+        List<ChordEcosystemManager.TendrilSlam> slams =
+                ChordEcosystemManager.prepareTendrilSlam(ctx.player, target, effScale);
+        if (slams.isEmpty()) {
+            continuePrimary(ctx, relic, targetCenter, anchor, ctx.scale * 0.86F, target);
+            return;
+        }
+        for (ChordEcosystemManager.TendrilSlam slam : slams) {
+            ChordEcosystemManager.applyTendrilSlamDamage(ctx.player, target, slam,
+                    effScale, dmgMult, ctx.baseDamage);
+        }
+        for (int i = 0; i < slams.size(); i++) {
+            Vec3 nextPos = target.isAlive() ? target.getBoundingBox().getCenter() : targetCenter;
+            LivingEntity nextTarget = target.isAlive() ? target : null;
+            if (i == 0) {
+                continuePrimary(ctx, relic, nextPos, slams.get(i).endpoint,
+                        ctx.scale * 0.86F, nextTarget);
+            } else {
+                continueSecondary(ctx, relic, nextPos, slams.get(i).endpoint,
+                        ctx.scale * 0.86F, nextTarget, i, true);
+            }
+        }
+    }
+
+    // 42) CRIMSON_RETURN
+    private static void executeCrimsonReturn(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                             float effScale, float dmgMult) {
+        Vec3 chest = resolveCasterChestAnchor(ctx.player);
+        Vec3 look = resolveLookDirection(ctx.player);
+        Vec3 horizontal = new Vec3(look.x, 0.0D, look.z);
+        if (horizontal.lengthSqr() < 1.0E-4D) {
+            horizontal = new Vec3(0.0D, 0.0D, 1.0D);
+        } else {
+            horizontal = horizontal.normalize();
+        }
+        Vec3 side = new Vec3(-horizontal.z, 0.0D, horizontal.x);
+        int batCount = Math.max(1, ChordConfig.crimsonReturnBatCount());
+        List<LivingEntity> candidates = findTargets(ctx, anchor, 14.0D);
+        LivingEntity mainTarget = findPreferredOrNearest(ctx, anchor, 14.0D);
+        Vec3 fallbackPoint = ctx.player.getEyePosition().add(ctx.player.getLookAngle().scale(8.0D));
+        for (int i = 0; i < batCount; i++) {
+            final int batIndex = i;
+            double sideOffset = (i - (batCount - 1) * 0.5D) * 0.45D;
+            Vec3 start = chest.add(side.scale(sideOffset))
+                    .add(0.0D, 0.35D + (i % 2) * 0.25D, 0.0D)
+                    .subtract(horizontal.scale(0.35D));
+            LivingEntity targetForBat = !candidates.isEmpty()
+                    ? candidates.get(Math.min(i, candidates.size() - 1)) : mainTarget;
+            if (targetForBat != null && !targetForBat.isAlive()) {
+                targetForBat = null;
+            }
+            Vec3 targetPoint = targetForBat != null
+                    ? targetForBat.getBoundingBox().getCenter() : fallbackPoint;
+            int seed = ((batIndex & 0xFF) << 24) | (ctx.player.getId() & 0xFFFFFF);
+            S2CChordFxPacket packet = new S2CChordFxPacket(
+                    S2CChordFxPacket.FX_CRIMSON_RETURN_BAT,
+                    start.x, start.y, start.z,
+                    targetPoint.x, targetPoint.y, targetPoint.z,
+                    relic.primaryColor(), ctx.inheritedColor,
+                    (byte) relic.domain().ordinal(), (byte) ctx.inheritedDomainOrdinal,
+                    effScale, 24, seed);
+            ChordNetwork.sendFxNearby(ctx.level, start, packet);
+            playSound(ctx, start, SoundEvents.BAT_TAKEOFF, 0.45F, 1.3F + i * 0.08F);
+
+            final LivingEntity assignedTarget = targetForBat;
+            final Vec3 assignedPoint = targetPoint;
+            int arriveDelay = 10 + (batIndex % 3);
+            schedule(ctx, arriveDelay, () -> {
+                Vec3 bitePos = assignedTarget != null && assignedTarget.isAlive()
+                        ? assignedTarget.getBoundingBox().getCenter() : assignedPoint;
+                if (assignedTarget != null && assignedTarget.isAlive()) {
+                    dealChordDamage(ctx, assignedTarget,
+                            ctx.baseDamage * (float) ChordConfig.crimsonReturnBatDamageMultiplier()
+                                    * effScale * dmgMult);
+                }
+                playSound(ctx, bitePos, SoundEvents.BAT_HURT, 0.45F, 1.2F);
+                LivingEntity nextTarget = assignedTarget != null && assignedTarget.isAlive()
+                        ? assignedTarget : null;
+                if (batIndex == 0) {
+                    continuePrimary(ctx, relic, bitePos, start, ctx.scale * 0.86F, nextTarget);
+                } else {
+                    continueSecondary(ctx, relic, bitePos, start, ctx.scale * 0.86F,
+                            nextTarget, batIndex);
+                }
+                int returnDelay = 10 + ((batIndex + 1) % 3);
+                schedule(ctx, returnDelay, () -> {
+                    float heal = (float) ChordConfig.crimsonReturnBatHeal();
+                    healPlayerWithCap(ctx, ctx.player, heal);
+                    playSound(ctx, ctx.player.position().add(0.0D, 1.0D, 0.0D),
+                            SoundEvents.BAT_LOOP, 0.3F, 1.4F);
+                });
+            });
+        }
+    }
+
+    // 43) NECTAR_STING
+    private static void executeNectarSting(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                           float effScale, float dmgMult) {
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, effScale,
+                (float) ChordConfig.nectarStingChainMultiplier(), inheritedColor,
+                relic.domain().ordinal(), true, true, ctx.forbidRevenantInfect);
+        ChordBeeSwarmManager.spawnNectarStingBees(ctx.player, ticket);
+        continuePrimary(ctx, relic, anchor, anchor, ctx.scale * 0.90F, ctx.preferredTarget);
+    }
+
+    // 44) FURY_HIVE
+    private static void executeFuryHive(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                        float effScale, float dmgMult) {
+        playSound(ctx, anchor, SoundEvents.BEE_LOOP, 0.45F, 1.1F);
+        continuePrimary(ctx, relic, anchor, anchor, ctx.scale * 0.92F, ctx.preferredTarget);
+    }
+
+    // 45) SUNDER_PLUME
+    private static void executeSunderPlume(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                           float effScale, float dmgMult) {
+        LivingEntity target = findPreferredOrNearest(ctx, anchor,
+                Math.max(2.0D, ChordConfig.sunderPlumeSearchRange()));
+        if (target == null) {
+            Vec3 center = anchor;
+            double angle = ctx.level.random.nextDouble() * Math.PI * 2.0D;
+            Vec3 takeoff = center.add(Math.cos(angle) * 4.0D, 6.9D, Math.sin(angle) * 4.0D);
+            int tiltSeed = ctx.level.random.nextInt();
+            sendNodeFx(ctx, S2CChordFxPacket.FX_SUNDER_PLUME_DIVE, takeoff, center,
+                    relic, effScale, 16, tiltSeed);
+            playSound(ctx, takeoff, SoundEvents.TRIDENT_RIPTIDE_1, 0.65F, 1.65F);
+            continuePrimary(ctx, relic, center, center, ctx.scale * 0.85F, null);
+            return;
+        }
+        Vec3 center = target.getBoundingBox().getCenter();
+        double angle = ctx.level.random.nextDouble() * Math.PI * 2.0D;
+        Vec3 takeoff = center.add(Math.cos(angle) * 4.0D, 6.9D, Math.sin(angle) * 4.0D);
+        int tiltSeed = ctx.level.random.nextInt();
+        sendNodeFx(ctx, S2CChordFxPacket.FX_SUNDER_PLUME_DIVE, takeoff, center,
+                relic, effScale, 16, tiltSeed);
+        playSound(ctx, takeoff, SoundEvents.TRIDENT_RIPTIDE_1, 0.65F, 1.65F);
+        playSound(ctx, takeoff, SoundEvents.GLASS_BREAK, 0.3F, 1.8F);
+        playSound(ctx, center, SoundEvents.AMETHYST_BLOCK_CHIME, 0.55F, 1.75F);
+
+        float diveDamage = ctx.baseDamage * (float) ChordConfig.sunderPlumeDiveDamageMultiplier()
+                * effScale * dmgMult;
+        dealChordDamage(ctx, target, diveDamage);
+        double corridorRadius = Math.max(0.35D, 1.1D * effScale);
+        for (LivingEntity victim : findTargetsAlongSegment(ctx, takeoff, center, corridorRadius)) {
+            if (victim == target || !victim.isAlive()) {
+                continue;
+            }
+            dealChordDamage(ctx, victim, diveDamage * 0.70F);
+        }
+        if (target.isAlive()) {
+            ChordSunderManager.applyMark(ctx.player, target, effScale);
+        }
+        Vec3 nextPos = target.isAlive() ? target.getBoundingBox().getCenter() : center;
+        continuePrimary(ctx, relic, nextPos, center, ctx.scale * 0.85F,
+                target.isAlive() ? target : null);
+    }
+
+    // ------------------------------------------------------------------
+    // v0.8.0 "沙暴与恐慑" relic implementations (46..52)
+    // ------------------------------------------------------------------
+
+    // 46) SANDMAW_JAWS
+    private static void executeSandmawJaws(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                           float effScale, float dmgMult) {
+        LivingEntity primary = findPreferredOrNearest(ctx, anchor, 12.0D);
+        Vec3 center = primary != null ? primary.getBoundingBox().getCenter() : anchor;
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        double radius = Math.max(1.0D, (leader
+                ? ChordConfig.sandmawJawsClampRadius()
+                : ChordConfig.sandmawJawsEruptRadius()) * effScale);
+        List<LivingEntity> victims = findTargets(ctx, center, radius);
+        if (primary != null && primary.isAlive() && !containsRef(victims, primary)
+                && primary.getBoundingBox().getCenter().distanceToSqr(center) <= radius * radius) {
+            victims.add(0, primary);
+        }
+        float damage = ctx.baseDamage * (float) ChordConfig.sandmawJawsDamageMultiplier()
+                * effScale * dmgMult;
+        int slowTicks = Math.max(0, ChordConfig.sandmawJawsSlowTicks());
+        int immunityTicks = Math.max(0, ChordConfig.sandmawJawsSuppressImmunityTicks());
+        if (leader) {
+            Vec3 dir = resolveHorizontalDirection(ctx, center, primary);
+            Vec3 side = new Vec3(-dir.z, 0.0D, dir.x);
+            Vec3 jawFrom = center.add(side.scale(radius));
+            Vec3 jawTo = center.subtract(side.scale(radius));
+            sendNodeFx(ctx, S2CChordFxPacket.FX_SANDMAW_CLAMP, jawFrom, jawTo, relic,
+                    effScale, 14, ctx.level.random.nextInt());
+            playSound(ctx, center, SoundEvents.ANVIL_LAND, 0.45F, 1.35F);
+            playSound(ctx, center, SoundEvents.PLAYER_ATTACK_CRIT, 0.55F, 1.1F);
+            double maxFold = 0.55D;
+            for (LivingEntity victim : victims) {
+                if (victim == null || !victim.isAlive()) {
+                    continue;
+                }
+                dealChordDamage(ctx, victim, damage);
+                if (!victim.isAlive()) {
+                    continue;
+                }
+                if (!ChordControlManager.isBossOrSealImmune(victim)) {
+                    Vec3 delta = center.subtract(victim.getBoundingBox().getCenter());
+                    Vec3 horizontal = new Vec3(delta.x, 0.0D, delta.z);
+                    if (horizontal.lengthSqr() > 1.0E-6D) {
+                        double distance = horizontal.length();
+                        Vec3 pull = horizontal.normalize().scale(Math.min(maxFold, distance));
+                        if (ctx.level.noCollision(victim,
+                                victim.getBoundingBox().move(pull.x, 0.0D, pull.z))) {
+                            double nextY = Math.min(victim.getDeltaMovement().y, 0.0D);
+                            victim.setDeltaMovement(pull.x, nextY, pull.z);
+                            victim.hurtMarked = true;
+                            victim.hasImpulse = true;
+                        }
+                    }
+                    if (slowTicks > 0) {
+                        ChordControlManager.applySuppression(ctx.player, victim, slowTicks,
+                                immunityTicks);
+                    }
+                }
+            }
+            continuePrimary(ctx, relic, center, center, ctx.scale * 0.88F,
+                    primary != null && primary.isAlive() ? primary : null);
+        } else {
+            Vec3 eruptFrom = center.add(0.0D, -1.2D, 0.0D);
+            Vec3 eruptTo = center.add(0.0D, 2.4D * Math.max(0.75F, effScale), 0.0D);
+            sendNodeFx(ctx, S2CChordFxPacket.FX_SANDMAW_ERUPT, eruptFrom, eruptTo, relic,
+                    effScale, 16, ctx.level.random.nextInt());
+            playSound(ctx, center, SoundEvents.GLASS_BREAK, 0.4F, 1.35F);
+            playSound(ctx, center, SoundEvents.PLAYER_ATTACK_CRIT, 0.5F, 0.95F);
+            for (LivingEntity victim : victims) {
+                if (victim == null || !victim.isAlive()) {
+                    continue;
+                }
+                dealChordDamage(ctx, victim, damage);
+                if (victim.isAlive() && slowTicks > 0) {
+                    ChordControlManager.applySuppression(ctx.player, victim, slowTicks,
+                            immunityTicks);
+                }
+            }
+            continuePrimary(ctx, relic, center, center, ctx.scale * 0.88F,
+                    primary != null && primary.isAlive() ? primary : null);
+        }
+    }
+
+    // 47) QUICKSAND_VORTEX
+    private static void executeQuicksandVortex(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                               float effScale, float dmgMult) {
+        // v0.9.0 ground terrain skill: explicitly uses GROUND_HORIZONTAL policy.
+        resolveAirBladeBasis(ctx, anchor, ctx.preferredTarget,
+                ChordAimPolicy.GROUND_HORIZONTAL);
+        Vec3 ground = findGroundBelow(ctx.level, anchor.add(0.0D, 0.3D, 0.0D), 6);
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.90F,
+                ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                true, true, ctx.forbidRevenantInfect);
+        ChordSandstormManager.deployVortex(ctx.player, ground, effScale, ctx.baseDamage, ticket);
+        playSound(ctx, ground, SoundEvents.SAND_BREAK, 0.65F, 1.1F);
+        playSound(ctx, ground, SoundEvents.BEACON_AMBIENT, 0.28F, 1.25F);
+        continuePrimary(ctx, relic, ground, ground, ctx.scale * 0.90F, ctx.preferredTarget);
+    }
+
+    // 48) DREAD_VISAGE
+    private static void executeDreadVisage(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                           float effScale, float dmgMult) {
+        LivingEntity primary = findPreferredOrNearest(ctx, anchor, 12.0D);
+        Vec3 center = primary != null ? primary.getBoundingBox().getCenter() : anchor;
+        double radius = Math.max(1.0D, ChordConfig.dreadVisageRadius() * effScale);
+        Vec3 overhead = center.add(0.0D, 4.0D * Math.max(0.75F, effScale), 0.0D);
+        sendNodeFx(ctx, S2CChordFxPacket.FX_DREAD_VISAGE, overhead, center, relic,
+                effScale, 20, ctx.level.random.nextInt());
+        playSound(ctx, overhead, SoundEvents.EVOKER_CAST_SPELL, 0.75F, 0.72F);
+        playSound(ctx, center, SoundEvents.ELDER_GUARDIAN_CURSE, 0.45F, 1.15F);
+        List<LivingEntity> victims = findTargets(ctx, center, radius);
+        float damage = ctx.baseDamage * (float) ChordConfig.dreadVisageDamageMultiplier()
+                * effScale * dmgMult;
+        int fearDuration = Math.max(10, ChordConfig.dreadVisageFearDurationTicks());
+        int fearImmunity = Math.max(0, ChordConfig.dreadVisageFearImmunityTicks());
+        for (LivingEntity victim : victims) {
+            if (victim == null || !victim.isAlive()) {
+                continue;
+            }
+            dealChordDamage(ctx, victim, damage);
+            if (victim.isAlive()) {
+                ChordControlManager.applyFear(ctx.player, victim, center,
+                        fearDuration, fearImmunity);
+            }
+        }
+        LivingEntity nextTarget = choosePrimaryTarget(ctx, victims);
+        Vec3 nextPos = nextTarget != null ? nextTarget.getBoundingBox().getCenter() : center;
+        continuePrimary(ctx, relic, nextPos, center, ctx.scale * 0.86F, nextTarget);
+    }
+
+    // 49) CRIMSON_TETHER
+    private static void executeCrimsonTether(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                             float effScale, float dmgMult) {
+        LivingEntity primary = findPreferredOrNearest(ctx, anchor, 12.0D);
+        if (primary == null || !primary.isAlive()) {
+            continuePrimary(ctx, relic, anchor, anchor, ctx.scale * 0.88F, null);
+            return;
+        }
+        Vec3 targetCenter = primary.getBoundingBox().getCenter();
+        Vec3 groundAnchor = findGroundBelow(ctx.level,
+                primary.position().add(0.0D, 0.3D, 0.0D), 6);
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.88F,
+                ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                true, true, ctx.forbidRevenantInfect);
+        boolean started = ChordSandstormManager.startTether(ctx.player, primary, groundAnchor,
+                effScale, ctx.baseDamage, ticket);
+        if (!started) {
+            continuePrimary(ctx, relic, targetCenter, targetCenter, ctx.scale * 0.88F, primary);
+            return;
+        }
+        // The 0.7s delayed collapse owns the single downstream advance at the collision center.
+    }
+
+    // 50) THUNDERCLAP_PALM
+    private static void executeThunderclapPalm(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                               float effScale, float dmgMult) {
+        LivingEntity primary = findPreferredOrNearest(ctx, anchor, 12.0D);
+        Vec3 targetCenter = primary != null ? primary.getBoundingBox().getCenter() : anchor;
+        Vec3 chest = resolveCasterChestAnchor(ctx.player);
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        boolean silenced = false;
+        playSound(ctx, chest, SoundEvents.PLAYER_ATTACK_CRIT, 0.85F, 1.55F);
+        playSound(ctx, targetCenter, SoundEvents.NOTE_BLOCK_CHIME.value(), 0.65F, 1.9F);
+        if (primary != null && primary.isAlive()) {
+            silenced = ChordControlManager.applySilence(ctx.player, primary,
+                    ChordConfig.thunderclapPalmSilenceDurationTicks(),
+                    ChordConfig.thunderclapPalmSilenceImmunityTicks());
+        }
+        int palmSeed = 0x50414C00 | (leader ? 1 : 0) | (silenced ? 2 : 0);
+        sendNodeFx(ctx, S2CChordFxPacket.FX_THUNDERCLAP_PALM, chest, targetCenter, relic,
+                effScale, 14, palmSeed);
+        float directDamage = ctx.baseDamage
+                * (float) ChordConfig.thunderclapPalmDamageMultiplier()
+                * effScale * dmgMult;
+        if (leader) {
+            if (primary != null && primary.isAlive()
+                    && !ChordControlManager.isControlImmune(primary)) {
+                Vec3 look = ctx.player.getLookAngle();
+                Vec3 horizontal = new Vec3(look.x, 0.0D, look.z);
+                if (horizontal.lengthSqr() < 1.0E-4D) {
+                    Vec3 delta = targetCenter.subtract(ctx.player.position());
+                    horizontal = new Vec3(delta.x, 0.0D, delta.z);
+                }
+                int inheritedColor = ctx.overrideInheritedColor >= 0
+                        ? ctx.overrideInheritedColor : relic.primaryColor();
+                ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.88F,
+                        ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                        true, true, ctx.forbidRevenantInfect);
+                if (ChordSandstormManager.startSlapFlight(ctx.player, primary, horizontal,
+                        effScale, ctx.baseDamage, ticket)) {
+                    // Wall dunk / bowling / timeout landing will advance through the dispatcher.
+                    return;
+                }
+            }
+            // Boss / seal-immune / no target: never launch, settle in place and continue directly.
+            if (primary != null && primary.isAlive()) {
+                dealChordDamage(ctx, primary, directDamage);
+            }
+            continuePrimary(ctx, relic, targetCenter, targetCenter, ctx.scale * 0.88F,
+                    primary != null && primary.isAlive() ? primary : null);
+            return;
+        }
+        // Trailing slot: never launch; in-place palm damage + silence interrupt + direct relay.
+        if (primary != null && primary.isAlive()) {
+            dealChordDamage(ctx, primary, directDamage);
+        }
+        continuePrimary(ctx, relic, targetCenter, targetCenter, ctx.scale * 0.88F,
+                primary != null && primary.isAlive() ? primary : null);
+    }
+
+    // 51) GLACIER_SURGE
+    private static void executeGlacierSurge(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                            float effScale, float dmgMult) {
+        Vec3 start = findGroundBelow(ctx.level,
+                ctx.player.position().add(0.0D, 0.3D, 0.0D), 5);
+        // v0.9.0 ground terrain skill: explicitly uses GROUND_HORIZONTAL policy.
+        Vec3 dir = resolveAirBladeBasis(ctx, start, ctx.preferredTarget,
+                ChordAimPolicy.GROUND_HORIZONTAL).forward;
+        double range = Math.max(3.0D, ChordConfig.glacierSurgeRange() * effScale);
+        Vec3 end = start.add(dir.scale(range));
+        int segments = Math.max(2, ChordConfig.glacierSurgeSegments());
+        // Pack segment count in low byte so client expands in 2*segments ticks, lingers, then fades smoothly.
+        int surgeSeed = (ctx.level.random.nextInt() & ~0xFF) | (segments & 0xFF);
+        sendNodeFx(ctx, S2CChordFxPacket.FX_GLACIER_SURGE, start, end, relic,
+                effScale, Math.max(2, segments * 2) + 18, surgeSeed);
+        playSound(ctx, start, SoundEvents.PLAYER_ATTACK_SWEEP, 0.75F, 1.3F);
+        playSound(ctx, start, SoundEvents.GLASS_BREAK, 0.35F, 1.65F);
+        double radius = Math.max(0.6D, ChordConfig.glacierSurgeRadius() * effScale);
+        float startMult = (float) ChordConfig.glacierSurgeStartDamageMultiplier();
+        float endMult = (float) ChordConfig.glacierSurgeEndDamageMultiplier();
+        int slowTicks = Math.max(0, ChordConfig.glacierSurgeSlowTicks());
+        double lift = Math.max(0.0D, ChordConfig.glacierSurgeLift());
+        Set<Integer> hitIds = new HashSet<>();
+        List<LivingEntity> recorded = new ArrayList<>();
+        ChordChainTicket surgeTicket = issueTicketForCurrentSlot(ctx,
+                ctx.scale * 0.85F, ctx.procMult,
+                ctx.overrideInheritedColor >= 0 ? ctx.overrideInheritedColor : relic.primaryColor(),
+                relic.domain().ordinal(), ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                ctx.forbidRevenantInfect);
+        for (int i = 0; i < segments; i++) {
+            final int segmentIndex = i;
+            final boolean finalSegment = i == segments - 1;
+            final double progress = (i + 1) / (double) segments;
+            final Vec3 segmentPos = start.add(dir.scale(range * progress));
+            final float damageMultiplier = startMult + (endMult - startMult) * (float) progress;
+            schedule(ctx, i * 2, () -> {
+                if (!ctx.player.isAlive()) {
+                    return;
+                }
+                if (!ChordChainDispatcher.validateSource(surgeTicket,
+                        ChordCuriosHelper.getOrderedChordChain(ctx.player),
+                        ChordConfig::isRelicEnabled)) {
+                    return;
+                }
+                List<LivingEntity> victims = findTargets(ctx, segmentPos, radius);
+                float damage = ctx.baseDamage * damageMultiplier * effScale * dmgMult;
+                for (LivingEntity victim : victims) {
+                    if (victim == null || !victim.isAlive()) {
+                        continue;
+                    }
+                    if (!hitIds.add(victim.getId())) {
+                        continue;
+                    }
+                    dealChordDamage(ctx, victim, damage);
+                    recorded.add(victim);
+                    if (!victim.isAlive()) {
+                        continue;
+                    }
+                    if (slowTicks > 0) {
+                        applyControlWithCap(ctx, victim, MobEffects.MOVEMENT_SLOWDOWN,
+                                slowTicks, 1);
+                    }
+                    if (finalSegment && !ChordControlManager.isBossOrSealImmune(victim)) {
+                        Vec3 current = victim.getDeltaMovement();
+                        victim.setDeltaMovement(current.x, Math.max(current.y, lift),
+                                current.z);
+                        victim.hurtMarked = true;
+                        victim.hasImpulse = true;
+                    }
+                }
+                playSound(ctx, segmentPos, SoundEvents.TRIDENT_RIPTIDE_1, 0.32F,
+                        1.22F + segmentIndex * 0.08F);
+                if (!finalSegment) {
+                    return;
+                }
+                List<LivingEntity> aliveRecorded = new ArrayList<>();
+                for (LivingEntity victim : recorded) {
+                    if (victim != null && victim.isAlive()) {
+                        aliveRecorded.add(victim);
+                    }
+                }
+                LivingEntity primary = choosePrimaryTarget(ctx, aliveRecorded);
+                Vec3 primaryPos = primary != null
+                        ? primary.getBoundingBox().getCenter() : end;
+                int primaryBudget = Math.max(1, ChordConfig.procMaxSecondaryBranches() + 1);
+                ChordChainDispatcher.advance(surgeTicket, ctx.player, primary, primaryPos,
+                        primaryBudget, ctx.baseDamage);
+                int secondaryIndex = 0;
+                int maxSecondary = Math.min(3,
+                        Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+                for (LivingEntity victim : aliveRecorded) {
+                    if (victim == primary) {
+                        continue;
+                    }
+                    if (secondaryIndex >= maxSecondary) {
+                        break;
+                    }
+                    secondaryIndex++;
+                    ChordChainDispatcher.advance(surgeTicket, ctx.player, victim,
+                            victim.getBoundingBox().getCenter(), 1, ctx.baseDamage);
+                }
+            });
+        }
+    }
+
+    // 52) MAGMA_CRATER
+    private static void executeMagmaCrater(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                           float effScale, float dmgMult) {
+        // v0.9.0 ground terrain skill: explicitly uses GROUND_HORIZONTAL policy.
+        resolveAirBladeBasis(ctx, anchor, ctx.preferredTarget,
+                ChordAimPolicy.GROUND_HORIZONTAL);
+        Vec3 center = findGroundBelow(ctx.level, anchor.add(0.0D, 0.3D, 0.0D), 6);
+        double radius = Math.max(0.8D, ChordConfig.magmaCraterRadius() * effScale);
+        double height = Math.max(1.0D, ChordConfig.magmaCraterHeight() * effScale);
+        double explosionRadius = Math.max(radius, height * 0.5D + 0.8D);
+        S2CChordFxPacket packet = new S2CChordFxPacket(
+                S2CChordFxPacket.FX_MAGMA_CRATER,
+                center.x, center.y, center.z,
+                center.x, center.y, center.z,
+                relic.primaryColor(), relic.secondaryColor(),
+                (byte) relic.domain().ordinal(), (byte) ctx.inheritedDomainOrdinal,
+                (float) radius, 4 + 20, ctx.level.random.nextInt());
+        ChordNetwork.sendFxNearby(ctx.level, center, packet);
+        playSound(ctx, center, SoundEvents.BLAZE_SHOOT, 0.45F, 0.85F);
+        playSound(ctx, center, SoundEvents.LAVA_POP, 0.5F, 1.15F);
+        int burnTicks = Math.max(0, ChordConfig.magmaCraterBurnTicks());
+        ChordChainTicket craterTicket = issueTicketForCurrentSlot(ctx,
+                ctx.scale * 0.86F, ctx.procMult,
+                ctx.overrideInheritedColor >= 0 ? ctx.overrideInheritedColor : relic.primaryColor(),
+                relic.domain().ordinal(), ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                ctx.forbidRevenantInfect);
+        schedule(ctx, Math.max(1, ChordConfig.magmaCraterChargeDelayTicks()), () -> {
+            if (!ctx.player.isAlive()) {
+                return;
+            }
+            if (!ChordChainDispatcher.validateSource(craterTicket,
+                    ChordCuriosHelper.getOrderedChordChain(ctx.player),
+                    ChordConfig::isRelicEnabled)) {
+                return;
+            }
+            playSound(ctx, center, SoundEvents.BLAZE_SHOOT, 0.75F, 0.75F);
+            playSound(ctx, center, SoundEvents.LAVA_POP, 0.75F, 0.8F);
+            playSound(ctx, center, SoundEvents.GENERIC_EXPLODE, 0.35F, 1.15F);
+            Vec3 columnCenter = center.add(0.0D, height * 0.5D, 0.0D);
+            List<LivingEntity> victims = new ArrayList<>();
+            for (LivingEntity victim : findTargets(ctx, columnCenter, explosionRadius)) {
+                if (victim == null || !victim.isAlive()) {
+                    continue;
+                }
+                Vec3 vc = victim.getBoundingBox().getCenter();
+                double dx = vc.x - center.x;
+                double dz = vc.z - center.z;
+                if (dx * dx + dz * dz > radius * radius) {
+                    continue;
+                }
+                if (victim.getBoundingBox().maxY < center.y
+                        || victim.getBoundingBox().minY > center.y + height + 0.5D) {
+                    continue;
+                }
+                victims.add(victim);
+            }
+            float damage = ctx.baseDamage
+                    * (float) ChordConfig.magmaCraterDamageMultiplier()
+                    * effScale * dmgMult;
+            for (LivingEntity victim : victims) {
+                dealChordDamage(ctx, victim, damage);
+                if (victim.isAlive() && burnTicks > 0) {
+                    victim.setRemainingFireTicks(Math.max(victim.getRemainingFireTicks(),
+                            burnTicks));
+                }
+            }
+            LivingEntity primary = choosePrimaryTarget(ctx, victims);
+            ChordChainDispatcher.advance(craterTicket, ctx.player, primary, center,
+                    Math.max(1, ChordConfig.procMaxSecondaryBranches() + 1), ctx.baseDamage);
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // v0.8.1 "阶梯刃" relic implementations (53..55)
+    // ------------------------------------------------------------------
+
+    @Nullable
+    private static Runnable airSwingReleaseCallback(ChainContext ctx) {
+        if (ctx.run.airSwingGateBlocked && ctx.source == TriggerSource.AIR_SWING
+                && ctx.depth == 0) {
+            return () -> releaseAirSwingFirstHit(ctx);
+        }
+        return null;
+    }
+
+    // 53) BREAKER_CLEAVE
+    private static void executeBreakerCleave(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                             float effScale, float dmgMult) {
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        Vec3 groundBase;
+        Vec3 direction;
+        if (leader) {
+            groundBase = findGroundBelow(ctx.level,
+                    ctx.player.position().add(0.0D, 0.3D, 0.0D), 5);
+            direction = resolveLookDirection(ctx.player);
+        } else {
+            LivingEntity targetRef = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                    ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+            if (targetRef != null && targetRef.isAlive()) {
+                groundBase = findGroundBelow(ctx.level,
+                        targetRef.position().add(0.0D, 0.3D, 0.0D), 6);
+                direction = targetRef.getBoundingBox().getCenter()
+                        .subtract(ctx.player.position());
+            } else {
+                groundBase = findGroundBelow(ctx.level, anchor.add(0.0D, 0.3D, 0.0D), 6);
+                direction = Vec3.ZERO;
+            }
+        }
+        // v0.9.0 ground fissure skill: explicitly projects through GROUND_HORIZONTAL.
+        direction = ChordAimPolicy.resolve(ChordAimPolicy.GROUND_HORIZONTAL,
+                direction, ctx.player.getYRot()).forward;
+        double originOffset = leader ? 1.25D : 0.0D;
+        Vec3 origin = groundBase.add(direction.scale(originOffset));
+        double range = Math.max(1.0D, ChordConfig.breakerCleaveRange());
+        Vec3 end = origin.add(direction.scale(range));
+        if (!ChordTieredBladeManager.canStartBreakerCleave(ctx.player.getUUID(), currentTick())) {
+            continuePrimary(ctx, relic, anchor, anchor, ctx.scale * 0.90F, ctx.preferredTarget);
+            return;
+        }
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.90F,
+                ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                ctx.forbidRevenantInfect);
+        boolean started = ChordTieredBladeManager.startBreakerCleave(ctx.level, ctx.player,
+                ticket, origin, end, effScale, dmgMult, ctx.baseDamage,
+                ctx.inheritedColor, ctx.inheritedDomainOrdinal,
+                airSwingReleaseCallback(ctx));
+        if (!started) {
+            continuePrimary(ctx, relic, anchor, anchor, ctx.scale * 0.90F, ctx.preferredTarget);
+        }
+    }
+
+    // 54) EXCALIBUR_ARC
+    private static void executeExcaliburArc(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                            float effScale, float dmgMult) {
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        Vec3 center;
+        Vec3 direction;
+        if (leader) {
+            center = resolveCasterChestAnchor(ctx.player);
+            direction = resolveLookDirection(ctx.player);
+        } else {
+            LivingEntity ref = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                    ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+            if (ref != null && ref.isAlive()) {
+                center = ref.getBoundingBox().getCenter();
+                direction = center.subtract(ctx.player.position());
+            } else {
+                center = anchor;
+                direction = resolveLookDirection(ctx.player);
+            }
+        }
+        // Excalibur Arc follows player look pitch within clamped melee arc limits.
+        direction = ChordAimPolicy.resolve(ChordAimPolicy.PITCH_CLAMPED,
+                direction, ctx.player.getYRot()).forward;
+        double radius = Math.max(1.0D, ChordConfig.excaliburArcRadius() * effScale);
+        Vec3 aimPoint = center.add(direction.scale(radius));
+        S2CChordFxPacket packet = new S2CChordFxPacket(
+                S2CChordFxPacket.FX_EXCALIBUR_ARC,
+                center.x, center.y, center.z,
+                aimPoint.x, aimPoint.y, aimPoint.z,
+                ChordRelicType.EXCALIBUR_ARC.primaryColor(),
+                ChordRelicType.EXCALIBUR_ARC.secondaryColor(),
+                (byte) relic.domain().ordinal(), (byte) ctx.inheritedDomainOrdinal,
+                (float) radius, 12, ctx.level.random.nextInt());
+        ChordNetwork.sendFxNearby(ctx.level, center, packet);
+        playSound(ctx, center, SoundEvents.PLAYER_ATTACK_SWEEP, 0.85F, 1.35F);
+        playSound(ctx, center, SoundEvents.AMETHYST_BLOCK_CHIME, 0.65F, 1.65F);
+
+        List<LivingEntity> victims = ChordTieredBladeManager.findExcaliburArcTargets(
+                ctx.player, ctx.level, center, direction, radius,
+                ChordConfig.excaliburArcArcDegrees());
+        float damage = ctx.baseDamage * (float) ChordConfig.excaliburArcDamageMultiplier()
+                * effScale * dmgMult;
+        boolean hitAny = false;
+        for (LivingEntity victim : victims) {
+            if (victim == null || !victim.isAlive()) {
+                continue;
+            }
+            float finalDamage = damage * ChordTieredBladeManager.excaliburUndeadMultiplier(
+                    ChordTieredBladeManager.isUndead(victim));
+            if (dealChordDamage(ctx, victim, finalDamage)) {
+                hitAny = true;
+            }
+        }
+        if (hitAny) {
+            float aegisScale = (float) (ChordConfig.excaliburArcAegisRadius()
+                    * Math.max(0.5F, effScale));
+            ChordTieredBladeManager.refreshExcaliburShield(ctx.player, aegisScale,
+                    (byte) ctx.inheritedDomainOrdinal);
+        }
+        LivingEntity primary = choosePrimaryTarget(ctx, victims);
+        Vec3 primaryPos = primary != null ? primary.getBoundingBox().getCenter()
+                : (leader ? aimPoint : center);
+        continuePrimary(ctx, relic, primaryPos, center, ctx.scale * 0.88F, primary);
+        int secondaryIndex = 0;
+        int maxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+        for (LivingEntity victim : victims) {
+            if (victim == primary) {
+                continue;
+            }
+            if (secondaryIndex >= maxSecondary) {
+                break;
+            }
+            secondaryIndex++;
+            continueSecondary(ctx, relic, victim.getBoundingBox().getCenter(), center,
+                    ctx.scale * 0.88F, victim, secondaryIndex);
+        }
+    }
+
+    // 55) TRUE_UMBRAL_DISC
+    private static void executeTrueUmbralDisc(ChainContext ctx, ChordRelicType relic,
+                                              Vec3 anchor, float effScale, float dmgMult) {
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        Vec3 center;
+        Vec3 direction;
+        if (leader) {
+            center = ctx.player.position().add(0.0D, 0.9D, 0.0D);
+            direction = resolveLookDirection(ctx.player);
+        } else {
+            LivingEntity ref = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                    ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+            if (ref != null && ref.isAlive()) {
+                center = ref.position().add(0.0D, 0.9D, 0.0D);
+                direction = ref.getBoundingBox().getCenter().subtract(ctx.player.position());
+            } else {
+                center = anchor;
+                direction = resolveLookDirection(ctx.player);
+            }
+        }
+        // v0.9.0: True Umbral Disc follows the unified FULL_3D aim policy.
+        direction = ChordAimPolicy.resolve(ChordAimPolicy.FULL_3D,
+                direction, ctx.player.getYRot()).forward;
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.90F,
+                ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                ctx.forbidRevenantInfect);
+        ChordTieredBladeManager.UmbralCastContext cast = ChordTieredBladeManager.startUmbralCast(
+                ctx.level, ctx.player, ticket, center, direction, effScale, dmgMult,
+                ctx.baseDamage, ctx.inheritedDomainOrdinal, airSwingReleaseCallback(ctx));
+        if (cast == null) {
+            continuePrimary(ctx, relic, anchor, anchor, ctx.scale * 0.90F, ctx.preferredTarget);
+            return;
+        }
+        double ringRadius = Math.max(0.5D, ChordConfig.trueUmbralRingRadius() * effScale);
+        List<LivingEntity> ringVictims = findTargets(ctx, center, ringRadius);
+        float ringDamage = ctx.baseDamage
+                * (float) ChordConfig.trueUmbralRingDamageMultiplier()
+                * effScale * dmgMult;
+        for (LivingEntity victim : ringVictims) {
+            if (victim == null || !victim.isAlive()) {
+                continue;
+            }
+            if (!ChordTieredBladeManager.umbralVisible(ctx.level, ctx.player, center, center, victim)
+                    || !cast.markHit(victim.getUUID())) continue;
+            dealChordDamage(ctx, victim, ringDamage);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // v0.9.0 "万剑终章" relic implementations (56..62)
+    // ------------------------------------------------------------------
+
+    // 56) TRUE_EXCALIBUR_ARC
+    private static void executeTrueExcaliburArc(ChainContext ctx, ChordRelicType relic,
+                                                 Vec3 anchor, float effScale, float dmgMult) {
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        Vec3 center;
+        AimBasis basis;
+        if (leader) {
+            center = resolveCasterChestAnchor(ctx.player);
+            basis = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D);
+        } else {
+            LivingEntity ref = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                    ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+            if (ref != null && ref.isAlive()) {
+                center = ref.getBoundingBox().getCenter();
+                basis = ChordAimPolicy.resolve(ChordAimPolicy.FULL_3D,
+                        center.subtract(ctx.player.position()), ctx.player.getYRot());
+            } else {
+                center = anchor;
+                basis = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D);
+            }
+        }
+        double radius = Math.max(1.0D, ChordConfig.trueExcaliburArcRadius() * effScale);
+        double arcDegrees = ChordConfig.trueExcaliburArcArcDegrees();
+        double thickness = Math.max(0.2D, ChordConfig.trueExcaliburArcThickness());
+        Vec3 aimPoint = center.add(basis.forward.scale(radius));
+        int yawCode = Math.floorMod(Math.round(basis.yawDeg), 360) & 0xFFFF;
+        int pitchCode = (Math.round(basis.pitchDeg) + 90) & 0xFFFF;
+        int seed = ((pitchCode & 0xFFFF) << 16) | (yawCode & 0xFFFF);
+        S2CChordFxPacket packet = new S2CChordFxPacket(
+                S2CChordFxPacket.FX_TRUE_EXCALIBUR_ARC,
+                center.x, center.y, center.z,
+                aimPoint.x, aimPoint.y, aimPoint.z,
+                ChordRelicType.TRUE_EXCALIBUR_ARC.primaryColor(),
+                ChordRelicType.TRUE_EXCALIBUR_ARC.secondaryColor(),
+                (byte) relic.domain().ordinal(), (byte) ctx.inheritedDomainOrdinal,
+                (float) radius, 16, seed);
+        ChordNetwork.sendFxNearby(ctx.level, center, packet);
+        playSound(ctx, center, SoundEvents.PLAYER_ATTACK_SWEEP, 0.95F, 1.25F);
+        playSound(ctx, center, SoundEvents.AMETHYST_BLOCK_CHIME, 0.75F, 1.65F);
+
+        Set<UUID> swingDedup = new HashSet<>();
+        List<LivingEntity> victims = ChordTieredBladeManager.findTrueExcaliburArcTargets(
+                ctx.player, ctx.level, center, basis, radius, thickness, arcDegrees,
+                swingDedup);
+        float damage = ctx.baseDamage
+                * (float) ChordConfig.trueExcaliburArcDamageMultiplier()
+                * effScale * dmgMult;
+        boolean hitAny = false;
+        for (LivingEntity victim : victims) {
+            if (victim == null || !victim.isAlive()) {
+                continue;
+            }
+            float finalDamage = damage * ChordTieredBladeManager.trueExcaliburUndeadMultiplier(
+                    ChordTieredBladeManager.isUndead(victim));
+            if (dealChordDamage(ctx, victim, finalDamage)) {
+                hitAny = true;
+            }
+        }
+        if (hitAny) {
+            float aegisScale = (float) (ChordConfig.trueExcaliburArcAegisRadius()
+                    * Math.max(0.5F, effScale));
+            ChordTieredBladeManager.refreshTrueExcaliburShield(ctx.player, aegisScale,
+                    (byte) ctx.inheritedDomainOrdinal);
+        }
+        LivingEntity primary = choosePrimaryTarget(ctx, victims);
+        Vec3 primaryPos = primary != null ? primary.getBoundingBox().getCenter()
+                : (leader ? aimPoint : center);
+        continuePrimary(ctx, relic, primaryPos, center, ctx.scale * 0.90F, primary);
+        int secondaryIndex = 0;
+        int maxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+        for (LivingEntity victim : victims) {
+            if (victim == primary) {
+                continue;
+            }
+            if (secondaryIndex >= maxSecondary) {
+                break;
+            }
+            secondaryIndex++;
+            continueSecondary(ctx, relic, victim.getBoundingBox().getCenter(), center,
+                    ctx.scale * 0.90F, victim, secondaryIndex);
+        }
+    }
+
+    // 57) TERRA_BLADE
+    private static void executeTerraBlade(ChainContext ctx, ChordRelicType relic,
+                                          Vec3 anchor, float effScale, float dmgMult) {
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        int beat;
+        if (leader) {
+            beat = ChordV090BladeManager.tryCommitTerraBeat(ctx.player.getUUID(), currentTick());
+            if (beat < 0) {
+                return;
+            }
+        } else {
+            beat = ChordV090BladeManager.terraBeat(ctx.player.getUUID(), currentTick());
+        }
+        ChordV090BladeManager.TerraBeatPlan plan = ChordV090BladeManager.planTerraBeat(beat);
+        Vec3 center;
+        AimBasis basis;
+        if (leader) {
+            center = resolveCasterChestAnchor(ctx.player);
+            basis = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D);
+        } else {
+            LivingEntity ref = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                    ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+            if (ref != null && ref.isAlive()) {
+                center = ref.getBoundingBox().getCenter();
+                basis = ChordAimPolicy.resolve(ChordAimPolicy.FULL_3D,
+                        center.subtract(ctx.player.position()), ctx.player.getYRot());
+            } else {
+                center = anchor;
+                basis = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D);
+            }
+        }
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * plan.damageScale,
+                ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                ctx.forbidRevenantInfect).withAnchor(ChainAnchor.emitterPath(center));
+        List<LivingEntity> victims = new ArrayList<>();
+        Set<UUID> hitDedup = new HashSet<>();
+        Vec3 relayPos = center;
+        float base = ctx.baseDamage * effScale * dmgMult * plan.damageScale;
+
+        if (beat == 0 || beat == 1) {
+            double radius = Math.max(1.0D, ChordConfig.terraBladeSlashRadius() * effScale);
+            double thickness = Math.max(1.2D, 2.2D * Math.max(0.75F, effScale));
+            Vec3 aimPoint = center.add(basis.forward.scale(radius));
+            sendNodeFx(ctx, S2CChordFxPacket.FX_TERRA_SLASH, center, aimPoint, relic,
+                    effScale, 10, plan.slashSeed);
+            playSound(ctx, center, SoundEvents.PLAYER_ATTACK_SWEEP, 0.85F, 1.35F);
+            playSound(ctx, center, SoundEvents.AMETHYST_BLOCK_CHIME, 0.55F, 1.55F);
+            List<LivingEntity> slashVictims =
+                    ChordTieredBladeManager.findTrueExcaliburArcTargets(ctx.player, ctx.level,
+                            center, basis, radius, thickness, 160.0D, hitDedup);
+            float damage = base * (float) ChordConfig.terraBladeSlashDamageMultiplier();
+            for (LivingEntity victim : slashVictims) {
+                if (victim == null || !victim.isAlive()) {
+                    continue;
+                }
+                if (dealChordDamage(ctx, victim, damage)) {
+                    victims.add(victim);
+                }
+            }
+            relayPos = aimPoint;
+        } else if (beat == 2) {
+            double spinRadius = Math.max(0.8D,
+                    ChordConfig.terraBladeSpinRadius() * effScale);
+            sendNodeFx(ctx, S2CChordFxPacket.FX_TERRA_SPIN, center, center, relic,
+                    (float) spinRadius, 12, ctx.level.random.nextInt());
+            playSound(ctx, center, SoundEvents.TRIDENT_RIPTIDE_1, 0.55F, 1.45F);
+            float spinDamage = base * (float) ChordConfig.terraBladeSpinDamageMultiplier();
+            for (LivingEntity victim : findTargets(ctx, center, spinRadius)) {
+                if (victim == null || !victim.isAlive()) {
+                    continue;
+                }
+                if (!hitDedup.add(victim.getUUID())) {
+                    continue;
+                }
+                if (dealChordDamage(ctx, victim, spinDamage)) {
+                    victims.add(victim);
+                }
+            }
+            int beamCount = Math.max(1, plan.beamCount);
+            List<Vec3> directions = ChordV090BladeManager.fanBeamDirections(basis,
+                    beamCount, 46.0D);
+            double beamRange = Math.max(2.0D, ChordConfig.terraBladeBeamRange());
+            double beamRadius = Math.max(0.35D, 0.75D * effScale);
+            float beamDamage = base * (float) ChordConfig.terraBladeBeamDamageMultiplier();
+            for (int i = 0; i < directions.size(); i++) {
+                Vec3 dir = directions.get(i);
+                Vec3 desiredEnd = center.add(dir.scale(beamRange));
+                BlockHitResult wall = ctx.level.clip(new ClipContext(center, desiredEnd,
+                        ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, ctx.player));
+                Vec3 end = wall != null && wall.getType() == HitResult.Type.BLOCK
+                        ? wall.getLocation() : desiredEnd;
+                if (end.distanceToSqr(center) < 1.0E-4D) {
+                    continue;
+                }
+                sendNodeFx(ctx, S2CChordFxPacket.FX_TERRA_BEAM_SWORD, center, end, relic,
+                        effScale, 10, i);
+                playSound(ctx, center, SoundEvents.TRIDENT_THROW, 0.45F,
+                        1.35F + i * 0.08F);
+                List<LivingEntity> beamVictims =
+                        findTargetsAlongSegmentForPlayer(ctx.player, ctx.level, center, end,
+                                beamRadius);
+                for (LivingEntity victim : beamVictims) {
+                    if (victim == null || !victim.isAlive()
+                            || !hitDedup.add(victim.getUUID())) {
+                        continue;
+                    }
+                    if (dealChordDamage(ctx, victim, beamDamage)) {
+                        victims.add(victim);
+                    }
+                }
+                relayPos = end;
+            }
+        } else {
+            double range = Math.max(2.0D, ChordConfig.terraBladeCrescentRange());
+            Vec3 desiredEnd = center.add(basis.forward.scale(range));
+            BlockHitResult wall = ctx.level.clip(new ClipContext(center, desiredEnd,
+                    ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, ctx.player));
+            Vec3 end = wall != null && wall.getType() == HitResult.Type.BLOCK
+                    ? wall.getLocation() : desiredEnd;
+            sendNodeFx(ctx, S2CChordFxPacket.FX_TERRA_CRESCENT, center, end, relic,
+                    effScale, 18, ctx.level.random.nextInt());
+            playSound(ctx, center, SoundEvents.PLAYER_ATTACK_SWEEP, 0.95F, 1.15F);
+            playSound(ctx, center, SoundEvents.AMETHYST_BLOCK_RESONATE, 0.7F, 1.45F);
+            double radius = Math.max(0.6D,
+                    ChordConfig.terraBladeCrescentRadius() * effScale);
+            float crescentDamage = base
+                    * (float) ChordConfig.terraBladeCrescentDamageMultiplier();
+            for (LivingEntity victim : findTargetsAlongSegmentForPlayer(ctx.player,
+                    ctx.level, center, end, radius)) {
+                if (victim == null || !victim.isAlive()
+                        || !hitDedup.add(victim.getUUID())) {
+                    continue;
+                }
+                if (dealChordDamage(ctx, victim, crescentDamage)) {
+                    victims.add(victim);
+                }
+            }
+            relayPos = end;
+        }
+
+        LivingEntity primary = choosePrimaryTarget(ctx, victims);
+        Vec3 primaryPos = primary != null ? primary.getBoundingBox().getCenter() : relayPos;
+        boolean hitAny = !victims.isEmpty();
+        if (hitAny || ctx.source != TriggerSource.AIR_SWING) {
+            int maxSecondary = Math.min(3, Math.max(0, ChordConfig.procMaxSecondaryBranches()));
+            ChordChainDispatcher.advance(ticket, ctx.player, primary, primaryPos,
+                    Math.max(1, maxSecondary + 1), ctx.baseDamage);
+            int secondaryIndex = 0;
+            for (LivingEntity victim : victims) {
+                if (victim == primary) {
+                    continue;
+                }
+                if (secondaryIndex >= maxSecondary) {
+                    break;
+                }
+                secondaryIndex++;
+                ChordChainDispatcher.advance(ticket, ctx.player, victim,
+                        victim.getBoundingBox().getCenter(), 1, ctx.baseDamage);
+            }
+        }
+    }
+
+    // 58) HORSEMAN_BLADE
+    private static void executeHorsemanBlade(ChainContext ctx, ChordRelicType relic,
+                                             Vec3 anchor, float effScale, float dmgMult) {
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        if (!leader) {
+            LivingEntity ref = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                    ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+            if (ref != null && ref.isAlive()) {
+                Vec3 targetCenter = ref.getBoundingBox().getCenter();
+                int inheritedColor = ctx.overrideInheritedColor >= 0
+                        ? ctx.overrideInheritedColor : relic.primaryColor();
+                ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.90F,
+                        ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                        ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                        ctx.forbidRevenantInfect).withAnchor(ChainAnchor.targetSelf(targetCenter));
+                if (ChordV090BladeManager.spawnHorsemanPumpkin(ctx.level, ctx.player, ticket,
+                        ref, targetCenter, effScale, dmgMult, ctx.baseDamage)) {
+                    return;
+                }
+                continuePrimary(ctx, relic, targetCenter, anchor, ctx.scale * 0.90F, ref);
+                return;
+            }
+            continuePrimary(ctx, relic, anchor, anchor, ctx.scale * 0.90F, ctx.preferredTarget);
+            return;
+        }
+        Vec3 center = resolveCasterChestAnchor(ctx.player);
+        AimBasis basis = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D);
+        double range = Math.max(2.0D, ChordConfig.horsemanSlashRange());
+        Vec3 desiredEnd = center.add(basis.forward.scale(range));
+        BlockHitResult wall = ctx.level.clip(new ClipContext(center, desiredEnd,
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, ctx.player));
+        Vec3 end = wall != null && wall.getType() == HitResult.Type.BLOCK
+                ? wall.getLocation() : desiredEnd;
+        sendNodeFx(ctx, S2CChordFxPacket.FX_HORSEMAN_SLASH, center, end, relic,
+                effScale, 12, ctx.level.random.nextInt());
+        playSound(ctx, center, SoundEvents.PLAYER_ATTACK_SWEEP, 0.85F, 0.85F);
+        playSound(ctx, center, SoundEvents.BLAZE_SHOOT, 0.45F, 0.75F);
+        double radius = Math.max(0.4D, ChordConfig.horsemanSlashRadius() * effScale);
+        List<LivingEntity> victims = findTargetsAlongSegmentForPlayer(ctx.player,
+                ctx.level, center, end, radius);
+        float damage = ctx.baseDamage
+                * (float) ChordConfig.horsemanSlashDamageMultiplier()
+                * effScale * dmgMult;
+        List<LivingEntity> hitVictims = new ArrayList<>();
+        for (LivingEntity victim : victims) {
+            if (victim == null || !victim.isAlive()) {
+                continue;
+            }
+            if (dealChordDamage(ctx, victim, damage) && victim.isAlive()) {
+                hitVictims.add(victim);
+            }
+        }
+        LivingEntity primary = choosePrimaryTarget(ctx, hitVictims);
+        boolean spawned = false;
+        if (primary != null && primary.isAlive()) {
+            int inheritedColor = ctx.overrideInheritedColor >= 0
+                    ? ctx.overrideInheritedColor : relic.primaryColor();
+            ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.90F,
+                    ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                    ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                    ctx.forbidRevenantInfect).withAnchor(ChainAnchor.impactPoint(center, end));
+            spawned = ChordV090BladeManager.spawnHorsemanPumpkin(ctx.level, ctx.player, ticket,
+                    primary, primary.getBoundingBox().getCenter(), effScale, dmgMult,
+                    ctx.baseDamage);
+        }
+        if (!spawned) {
+            Vec3 nextPos = primary != null ? primary.getBoundingBox().getCenter() : end;
+            continuePrimary(ctx, relic, nextPos, center, ctx.scale * 0.90F, primary);
+        }
+    }
+
+    // 59) FESTIVE_BLADE
+    private static void executeFestiveBlade(ChainContext ctx, ChordRelicType relic,
+                                            Vec3 anchor, float effScale, float dmgMult) {
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        if (leader) {
+            Vec3 origin = resolveCasterChestAnchor(ctx.player);
+            AimBasis basis = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D);
+            ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.92F,
+                    ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                    ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                    ctx.forbidRevenantInfect).withAnchor(ChainAnchor.emitterPath(origin));
+            int dropped = ChordV090BladeManager.spawnFestiveFromStar(ctx.level, ctx.player,
+                    ticket, origin, basis, effScale, dmgMult, ctx.baseDamage);
+            if (dropped <= 0) {
+                continuePrimary(ctx, relic, origin.add(basis.forward.scale(
+                        ChordConfig.festiveStarRange())), origin, ctx.scale * 0.92F,
+                        ctx.preferredTarget);
+            }
+            return;
+        }
+        LivingEntity ref = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+        Vec3 targetCenter = ref != null && ref.isAlive()
+                ? ref.getBoundingBox().getCenter() : anchor;
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.92F,
+                ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                ctx.forbidRevenantInfect).withAnchor(ChainAnchor.targetSelf(targetCenter));
+        int dropped = ChordV090BladeManager.spawnFestiveTrailing(ctx.level, ctx.player, ticket,
+                targetCenter, effScale, dmgMult, ctx.baseDamage);
+        if (dropped <= 0) {
+            continuePrimary(ctx, relic, targetCenter, anchor, ctx.scale * 0.92F, ref);
+        }
+    }
+
+    // 60) STAR_WRATH
+    private static void executeStarWrath(ChainContext ctx, ChordRelicType relic,
+                                         Vec3 anchor, float effScale, float dmgMult) {
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        LivingEntity target = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                ? ctx.preferredTarget : findNearestHostileTarget(ctx.player, anchor, 12.0D);
+        Vec3 baseCenter;
+        if (target != null && target.isAlive()) {
+            baseCenter = target.getBoundingBox().getCenter();
+        } else if (leader) {
+            Vec3 forward = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D).forward;
+            baseCenter = ctx.player.getEyePosition().add(forward.scale(8.0D));
+        } else {
+            baseCenter = anchor;
+        }
+        Vec3 groundCenter = findGroundBelow(ctx.level, baseCenter.add(0.0D, 0.3D, 0.0D), 6);
+        int count = Math.max(1, ChordConfig.starWrathMeteorCount());
+        int interval = Math.max(1, ChordConfig.starWrathMeteorIntervalTicks());
+        Vec3 playerPos = ctx.player.position();
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.95F,
+                ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                ctx.forbidRevenantInfect).withAnchor(ChainAnchor.impactPoint(playerPos,
+                groundCenter));
+        Vec3 aimHorizontal = resolveAimBasis(ctx, ChordAimPolicy.GROUND_HORIZONTAL).forward;
+        // Server-random scatter: three impacts within 1.6..2.4 blocks of the target,
+        // pairwise at least 1.2 blocks apart so no two meteors stack on one point.
+        List<Vec3> impacts = ChordV090BladeManager.planStarWrathImpacts(groundCenter, count,
+                ctx.level.random);
+        for (int i = 0; i < count; i++) {
+            Vec3 impact = impacts.get(i);
+            Vec3 horizontal = new Vec3(impact.x - playerPos.x, 0.0D,
+                    impact.z - playerPos.z);
+            if (horizontal.lengthSqr() < 1.0E-4D) {
+                horizontal = new Vec3(aimHorizontal.x, 0.0D, aimHorizontal.z);
+            }
+            if (horizontal.lengthSqr() < 1.0E-4D) {
+                horizontal = new Vec3(0.0D, 0.0D, 1.0D);
+            }
+            horizontal = horizontal.normalize();
+            Vec3 fallDirection = new Vec3(horizontal.x * 0.42D, -1.0D,
+                    horizontal.z * 0.42D).normalize();
+            int colourStage = i % 3;
+            ChordV090BladeManager.StarWrathMeteorPlan plan =
+                    ChordV090BladeManager.planStarWrathMeteor(ctx.level, impact,
+                            fallDirection, ChordConfig.starWrathDesiredHeight(),
+                            ChordConfig.starWrathMinClearance(), colourStage);
+            final Vec3 impactPos = impact;
+            final ChordV090BladeManager.StarWrathMeteorPlan meteorPlan = plan;
+            final int stage = colourStage;
+            schedule(ctx, i * interval, () -> {
+                if (!ChordChainDispatcher.live(ticket, ctx.player)) {
+                    return;
+                }
+                int fallTicks = meteorPlan.directBurst ? 2
+                        : Math.max(1, ChordConfig.starWrathMeteorFallTicks());
+                S2CChordFxPacket meteorPacket = new S2CChordFxPacket(
+                        S2CChordFxPacket.FX_STAR_WRATH_METEOR,
+                        meteorPlan.start.x, meteorPlan.start.y, meteorPlan.start.z,
+                        impactPos.x, impactPos.y, impactPos.z,
+                        ChordRelicType.STAR_WRATH.primaryColor(),
+                        ChordRelicType.STAR_WRATH.secondaryColor(),
+                        (byte) relic.domain().ordinal(),
+                        (byte) ctx.inheritedDomainOrdinal,
+                        Math.max(0.5F, effScale), fallTicks, stage);
+                ChordNetwork.sendFxNearby(ctx.level, meteorPlan.start, meteorPacket);
+                schedule(ctx, fallTicks, () -> {
+                    if (!ChordChainDispatcher.live(ticket, ctx.player)) {
+                        return;
+                    }
+                    double burstRadius = Math.max(0.8D,
+                            ChordConfig.starWrathBurstRadius() * effScale);
+                    S2CChordFxPacket burstPacket = new S2CChordFxPacket(
+                            S2CChordFxPacket.FX_STAR_WRATH_BURST,
+                            impactPos.x, impactPos.y, impactPos.z,
+                            impactPos.x, impactPos.y, impactPos.z,
+                            ChordRelicType.STAR_WRATH.primaryColor(),
+                            ChordRelicType.STAR_WRATH.secondaryColor(),
+                            (byte) relic.domain().ordinal(),
+                            (byte) ctx.inheritedDomainOrdinal,
+                            (float) burstRadius, 16, stage);
+                    ChordNetwork.sendFxNearby(ctx.level, impactPos, burstPacket);
+                    playSound(ctx, impactPos, SoundEvents.FIREWORK_ROCKET_BLAST, 0.75F,
+                            1.25F + stage * 0.08F);
+                    playSound(ctx, impactPos, SoundEvents.AMETHYST_BLOCK_CHIME, 0.55F, 1.55F);
+                    float damage = ctx.baseDamage
+                            * (float) ChordConfig.starWrathBurstDamageMultiplier()
+                            * (float) ChordConfig.starWrathMeteorDamageMultiplier()
+                            * effScale * dmgMult;
+                    List<LivingEntity> victims = findTargets(ctx, impactPos, burstRadius);
+                    for (LivingEntity victim : victims) {
+                        if (victim == null || !victim.isAlive()) {
+                            continue;
+                        }
+                        dealChordDamage(ctx, victim, damage);
+                    }
+                    LivingEntity primary = choosePrimaryTarget(ctx, victims);
+                    ChordChainDispatcher.advance(ticket, ctx.player, primary, impactPos,
+                            1, ctx.baseDamage);
+                });
+            });
+        }
+    }
+
+    // 61) MEOW_PRISM
+    private static void executeMeowPrism(ChainContext ctx, ChordRelicType relic,
+                                         Vec3 anchor, float effScale, float dmgMult) {
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        Vec3 origin;
+        Vec3 direction;
+        ChainAnchor chainAnchor;
+        if (leader) {
+            origin = resolveCasterChestAnchor(ctx.player);
+            direction = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D).forward;
+            chainAnchor = ChainAnchor.emitterPath(origin);
+        } else {
+            LivingEntity ref = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                    ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+            Vec3 targetCenter = ref != null && ref.isAlive()
+                    ? ref.getBoundingBox().getCenter() : anchor;
+            chainAnchor = ChainAnchor.targetSelf(targetCenter);
+            ChainAnchor.BallisticLaunch launch = ChainAnchor.resolveBallisticLaunch(
+                    chainAnchor, targetCenter, ctx.level, ctx.level.random);
+            origin = launch.origin;
+            direction = launch.direction;
+        }
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.92F,
+                ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                ctx.forbidRevenantInfect).withAnchor(chainAnchor);
+        if (!ChordV090BladeManager.launchMeowPrism(ctx.level, ctx.player, ticket, origin,
+                direction, effScale, dmgMult, ctx.baseDamage)) {
+            continuePrimary(ctx, relic, anchor, anchor, ctx.scale * 0.92F, ctx.preferredTarget);
+        }
+    }
+
+    // 62) ZENITH_CHORUS
+    private static void executeZenithChorus(ChainContext ctx, ChordRelicType relic,
+                                            Vec3 anchor, float effScale, float dmgMult) {
+        boolean leader = ctx.chainOffset + ctx.depth == 0;
+        Vec3 origin = resolveCasterChestAnchor(ctx.player);
+        AimBasis basis = resolveAimBasis(ctx, ChordAimPolicy.FULL_3D);
+        double range = Math.max(4.0D, ChordConfig.zenithChorusRange());
+        Vec3 focus;
+        if (leader) {
+            focus = origin.add(basis.forward.scale(range));
+        } else {
+            LivingEntity ref = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                    ? ctx.preferredTarget : resolveAnchorEntity(ctx);
+            focus = ref != null && ref.isAlive()
+                    ? ref.getBoundingBox().getCenter()
+                    : anchor.add(basis.forward.scale(range));
+        }
+        int inheritedColor = ctx.overrideInheritedColor >= 0
+                ? ctx.overrideInheritedColor : relic.primaryColor();
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, ctx.scale * 0.95F,
+                ctx.procMult, inheritedColor, relic.domain().ordinal(),
+                ctx.forbidOverdriveCharge, ctx.forbidSpindleCharge,
+                ctx.forbidRevenantInfect).withAnchor(ChainAnchor.impactPoint(origin, focus));
+        int swordCount = Math.max(1, ChordConfig.zenithChorusSwordCount());
+        int interval = Math.max(1, ChordConfig.zenithChorusLaunchIntervalTicks());
+        int colourIndex = ChordV090BladeManager.bladeColorIndex(ctx.chain, relic);
+        final Vec3 launchOrigin = origin;
+        final Vec3 farFocus = focus;
+        final AimBasis aimBasis = focus.distanceToSqr(origin) < 1.0E-4D ? basis
+                : ChordAimPolicy.resolve(ChordAimPolicy.FULL_3D, focus.subtract(origin), basis.yawDeg);
+        for (int i = 0; i < swordCount; i++) {
+            final int swordIndex = i;
+            schedule(ctx, i * interval, () -> {
+                if (!ChordChainDispatcher.live(ticket, ctx.player)) {
+                    return;
+                }
+                ChordV090BladeManager.launchZenithSword(ctx.level, ctx.player, ticket,
+                        launchOrigin, farFocus, aimBasis, swordIndex, colourIndex,
+                        effScale, dmgMult, ctx.baseDamage);
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // v0.10.0 companion relics
+    // ------------------------------------------------------------------
+
+    private static ChainAnchor anchorForNode(ChainContext ctx, Vec3 anchor,
+                                            @Nullable LivingEntity target) {
+        if (ctx.anchor != null) {
+            return ctx.anchor;
+        }
+        return ChainAnchor.emitterPath(anchor,
+                target != null ? target.getId() : -1);
+    }
+
+    private static void executeYoyoGlove(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                         float effScale, float dmgMult) {
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, effScale, ctx.procMult,
+                relic.primaryColor(), relic.domain().ordinal(), true, true, false)
+                .withAnchor(anchorForNode(ctx, anchor, ctx.preferredTarget));
+        LivingEntity target = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                ? ctx.preferredTarget : null;
+        ChordCompanionManager.bindYoyo(ctx.player, ticket, target, anchor, serverTick);
+    }
+
+    private static void executeLunarChakram(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                            float effScale, float dmgMult) {
+        LivingEntity target = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                ? ctx.preferredTarget : null;
+        if (target == null) {
+            List<LivingEntity> nearby = findTargets(ctx, anchor,
+                    Math.max(2.0D, ChordConfig.lunarChakramRange()));
+            if (!nearby.isEmpty()) {
+                target = nearby.get(0);
+            }
+        }
+        ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, effScale, ctx.procMult,
+                relic.primaryColor(), relic.domain().ordinal(), true, true, false)
+                .withAnchor(anchorForNode(ctx, anchor, target));
+        ChordCompanionManager.launchChakram(ctx.player, ticket, target, anchor,
+                ctx.baseDamage, serverTick);
+    }
+
+    private static void executePrismRibbon(ChainContext ctx, ChordRelicType relic, Vec3 anchor,
+                                           float effScale, float dmgMult) {
+        if (ctx.chainOffset + ctx.depth == 0) {
+            // First-slot Prism Ribbon is persistent: normal attacks are truncated to marking,
+            // and the ribbon itself opens roots on its own micro cooldown.
+            ChordChainTicket ticket = issueTicketForCurrentSlot(ctx, effScale, ctx.procMult,
+                    relic.primaryColor(), relic.domain().ordinal(), true, true, false)
+                    .withAnchor(anchorForNode(ctx, anchor, ctx.preferredTarget));
+            ChordCompanionManager.prepareFirstRibbon(ctx.player, ticket, anchor, serverTick);
+            return;
+        }
+        LivingEntity target = ctx.preferredTarget != null && ctx.preferredTarget.isAlive()
+                ? ctx.preferredTarget : null;
+        if (target == null) {
+            List<LivingEntity> nearby = findTargets(ctx, anchor,
+                    Math.max(2.0D, ChordConfig.prismRibbonRange()));
+            if (!nearby.isEmpty()) {
+                target = nearby.get(0);
+            }
+        }
+        Vec3 hitPos = target != null ? target.getBoundingBox().getCenter() : anchor;
+        Vec3 raidStart = resolveRibbonRaidStart(ctx.player, anchor, hitPos);
+        float raidDamage = ctx.baseDamage * dmgMult;
+        int seed = ctx.level.random.nextInt();
+        ChordCompanionManager.performRibbonRaidFx(ctx.player, raidStart, hitPos, serverTick, seed);
+        playSound(ctx, anchor, SoundEvents.PLAYER_ATTACK_SWEEP, 0.65F, 1.35F);
+        List<LivingEntity> pierced = findTargetsAlongSegmentForPlayer(ctx.player, ctx.level,
+                anchor, hitPos, 1.6D);
+        if (pierced.isEmpty() && target != null) {
+            pierced = List.of(target);
+        }
+        LivingEntity primary = target;
+        if (primary == null && !pierced.isEmpty()) {
+            primary = pierced.get(0);
+        }
+        java.util.Set<Integer> sweptIds = new HashSet<>();
+        for (LivingEntity victim : pierced) {
+            if (victim == null || !victim.isAlive() || !sweptIds.add(victim.getId())) {
+                continue;
+            }
+            float finalDamage = ChordCompanionManager.ribbonNodeDamage(ctx.player,
+                    raidDamage, victim, serverTick);
+            // Protected proxy damage: explicitly never grants active attack / charge.
+            dealEffectDamage(ctx.player, victim, finalDamage, false);
+        }
+        // Back-slot raid forwards through advance() at most once and never opens a new root.
+        int remaining = ctx.rootBudget.remainingBranches();
+        if (remaining > 0) {
+            int slice = Math.max(1, Math.min(
+                    ChordConfig.procMaxSecondaryBranches() + 1, remaining));
+            int targetId = primary != null ? primary.getId() : -1;
+            ChainAnchor raidAnchor = ChainAnchor.impactPoint(anchor, hitPos, targetId);
+            ChordChainTicket raidTicket = issueTicketForCurrentSlot(ctx, effScale,
+                    ctx.procMult, relic.primaryColor(), relic.domain().ordinal(),
+                    true, true, false).withAnchor(raidAnchor);
+            ChordChainDispatcher.advance(raidTicket, ctx.player, primary, hitPos, slice,
+                    ctx.baseDamage);
+        }
+    }
+
+    /**
+     * Back-slot ribbon raids need at least 2.8 blocks of entry distance; when the incoming
+     * anchor is too close to the target, start 3.5 blocks away from the target opposite the
+     * player's view with a random diagonal rear-up offset instead of collapsing into a dot.
+     */
+    private static Vec3 resolveRibbonRaidStart(ServerPlayer player, @Nullable Vec3 anchor,
+                                               @Nullable Vec3 hitPos) {
+        if (anchor != null && hitPos != null && anchor.distanceTo(hitPos) >= 2.8D) {
+            return anchor;
+        }
+        Vec3 center = hitPos != null ? hitPos : (anchor != null ? anchor : player.position());
+        Vec3 look = player.getLookAngle();
+        Vec3 horizontal = new Vec3(look.x, 0.0D, look.z);
+        RandomSource random = player.level().random;
+        Vec3 back;
+        if (horizontal.lengthSqr() > 1.0E-4D) {
+            back = horizontal.normalize().scale(-1.0D);
+        } else {
+            double angle = random.nextDouble() * Math.PI * 2.0D;
+            back = new Vec3(Math.cos(angle), 0.0D, Math.sin(angle));
+        }
+        double jitter = (random.nextDouble() - 0.5D) * Math.toRadians(70.0D);
+        double cos = Math.cos(jitter);
+        double sin = Math.sin(jitter);
+        Vec3 rotated = new Vec3(back.x * cos - back.z * sin, 0.0D,
+                back.z * cos + back.x * sin);
+        Vec3 dir = new Vec3(rotated.x, 0.38D, rotated.z);
+        if (dir.lengthSqr() < 1.0E-4D) {
+            dir = new Vec3(0.0D, 1.0D, 0.0D);
+        }
+        return center.add(dir.normalize().scale(3.5D));
+    }
+
+    /**
+     * Server-authoritative handled for {@code C2SChordAirSwingPacket}.
+     * All direction / weapon / cooldown values are re-read on the server.
+     */
+    public static void onAirSwingRequest(ServerPlayer player) {
+        if (player == null || !player.isAlive() || player.isSpectator()) {
+            return;
+        }
+        if (!ChordConfig.airSwingEnabled()) {
+            return;
+        }
+        if (!(player.level() instanceof ServerLevel)) {
+            return;
+        }
+        if (player.pick(player.getBlockReach(), 0.0F, false).getType() != HitResult.Type.MISS) {
+            return;
+        }
+        UUID playerId = player.getUUID();
+        List<ChordRelicType> chain = ChordCuriosHelper.getOrderedChordChain(player);
+        if (chain.isEmpty()) {
+            return;
+        }
+        ChordRelicType first = chain.get(0);
+        if (first == null || !first.isAirSwingStarter() || !ChordConfig.isRelicEnabled(first)) {
+            return;
+        }
+        boolean terraStarter = first == ChordRelicType.TERRA_BLADE;
+        double attackSpeed = Math.max(0.1D, player.getAttributeValue(Attributes.ATTACK_SPEED));
+        double weaponCooldown = 20.0D / attackSpeed;
+        int minInterval = (int) Math.max(6.0D, Math.ceil(weaponCooldown * 0.80D));
+        Long last = LAST_AIR_SWING_TICKS.get(playerId);
+        if (terraStarter) {
+            // v0.9.0 P0: Terra Blade bypasses the weapon/global charge gate (0.85/0.80)
+            // and uses its own server-authoritative 8t combo dedup.
+            if (!ChordV090BladeManager.canStartTerraCast(playerId, serverTick)) {
+                return;
+            }
+        } else {
+            if (last != null && serverTick - last < minInterval) {
+                return;
+            }
+            if (player.getAttackStrengthScale(0.5F) < 0.80F) {
+                return;
+            }
+        }
+        ItemStack mainHand = player.getMainHandItem();
+        boolean weaponValid = mainHand.getItem() instanceof SwordItem
+                || mainHand.getItem() instanceof AxeItem
+                || mainHand.getItem() instanceof TridentItem
+                || hasPositiveAttackDamageModifier(mainHand);
+        if (!weaponValid && !hasSeveredCourtEquipped(chain)) {
+            return;
+        }
+        LAST_AIR_SWING_TICKS.put(playerId, serverTick);
+        if (!terraStarter) {
+            player.resetAttackStrengthTicker();
+        }
+
+        TriggerOptions options = new TriggerOptions();
+        options.source = TriggerSource.AIR_SWING;
+        options.rootAttackId = nextRootAttackId();
+        options.chainOverride = chain;
+        options.bypassCooldown = true;
+        options.resetCooldown = false;
+        triggerWithOptions(player, resolveCasterChestAnchor(player), null,
+                resolveBaseDamage(player), options);
+    }
+
+    private static boolean hasPositiveAttackDamageModifier(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return false;
+        }
+        try {
+            var modifiers = stack.getAttributeModifiers(EquipmentSlot.MAINHAND);
+            for (AttributeModifier modifier : modifiers.get(Attributes.ATTACK_DAMAGE)) {
+                if (modifier.getAmount() > 0.0D) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+            // Fall through to false: server treats the main hand as unarmed.
+        }
+        return false;
+    }
+
+    private static boolean hasSeveredCourtEquipped(List<ChordRelicType> chain) {
+        if (chain == null) {
+            return false;
+        }
+        for (ChordRelicType relic : chain) {
+            if (relic == ChordRelicType.SEVERED_COURT && ChordConfig.isRelicEnabled(relic)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Vec3 resolveLookDirection(ServerPlayer player) {
+        Vec3 look = player.getLookAngle();
+        if (look.lengthSqr() < 1.0E-4D) {
+            return new Vec3(0.0D, 0.0D, 1.0D);
+        }
+        return look.normalize();
+    }
+
+    private static Vec3 resolveRawDirection(ChainContext ctx, Vec3 origin,
+                                            @Nullable LivingEntity preferred) {
+        LivingEntity target = preferred;
+        if (target == null) {
+            target = ctx.run.primaryTarget;
+        }
+        if (target != null && target.isAlive() && !(target instanceof Player)) {
+            Vec3 delta = target.getBoundingBox().getCenter().subtract(origin);
+            if (delta.lengthSqr() > 1.0E-6D) {
+                return delta;
+            }
+        }
+        Vec3 look = ctx.player.getLookAngle();
+        return look.lengthSqr() < 1.0E-6D ? new Vec3(0.0D, 0.0D, 1.0D) : look;
+    }
+
+    private static AimBasis resolveAimBasis(ChainContext ctx, ChordAimPolicy policy) {
+        return ChordAimPolicy.resolve(policy, ctx.player.getLookAngle(), ctx.player.getYRot());
+    }
+
+    private static AimBasis resolveAirBladeBasis(ChainContext ctx, Vec3 origin,
+                                                  @Nullable LivingEntity preferred,
+                                                  ChordAimPolicy policy) {
+        Vec3 raw = resolveRawDirection(ctx, origin, preferred);
+        return ChordAimPolicy.resolve(policy, raw, ctx.player.getYRot());
+    }
+
+    public static boolean isValidTargetForPlayer(ServerPlayer player, LivingEntity entity) {
+        if (entity == null || !entity.isAlive() || entity.isSpectator()
+                || entity == player || entity instanceof Player) {
+            return false;
+        }
+        if (ChordRevenantManager.isFriendlyServant(entity)) {
+            return false;
+        }
+        if (entity instanceof TamableAnimal tamable
+                && tamable.isTame()
+                && player.getUUID().equals(tamable.getOwnerUUID())) {
+            return false;
+        }
+        return entity instanceof Enemy
+                || (ChordConfig.allowTargetDummies() && isTargetDummy(entity));
+    }
+
+    @Nullable
+    public static LivingEntity findNearestHostileTarget(ServerPlayer player, Vec3 center, double radius) {
+        if (player == null || center == null) {
+            return null;
+        }
+        List<LivingEntity> targets = findDomainTargets(player, center, radius, 1);
+        return targets.isEmpty() ? null : targets.get(0);
+    }
+
+    public static List<LivingEntity> findDomainTargets(ServerPlayer player, Vec3 center,
+                                                       double radius, int limit) {
+        if (player == null || center == null || !(player.level() instanceof ServerLevel level)) {
+            return List.of();
+        }
+        double r = Math.max(0.1D, radius);
+        AABB box = new AABB(center.x - r, center.y - r, center.z - r,
+                center.x + r, center.y + r, center.z + r);
+        List<LivingEntity> result = new ArrayList<>();
+        for (LivingEntity entity : level.getEntitiesOfClass(LivingEntity.class, box,
+                e -> isValidTargetForPlayer(player, e))) {
+            if (entity.position().distanceToSqr(center) <= r * r
+                    || entity.getBoundingBox().getCenter().distanceToSqr(center) <= r * r) {
+                result.add(entity);
+            }
+        }
+        result.sort(Comparator.comparingDouble(e -> e.position().distanceToSqr(center)));
+        if (limit > 0 && result.size() > limit) {
+            return new ArrayList<>(result.subList(0, limit));
+        }
+        return result;
+    }
+
+    public static boolean applyDomainSlashDamage(ServerPlayer player, LivingEntity target, float amount) {
+        if (player == null || target == null || !target.isAlive() || amount <= 0.0F) {
+            return false;
+        }
+        if (!(player.level() instanceof ServerLevel level)) {
+            return false;
+        }
+        float finalAmount = amount * (float) ChordConfig.globalDamageMultiplier();
+        boolean previous = IN_CHORD_DAMAGE.get();
+        IN_CHORD_DAMAGE.set(Boolean.TRUE);
+        try {
+            target.invulnerableTime = 0;
+            return target.hurt(level.damageSources().indirectMagic(player, player), finalAmount);
+        } catch (Throwable t) {
+            ChordMod.LOGGER.warn("[Chord] Severed Court slash failed: {}", t.toString());
+            return false;
+        } finally {
+            IN_CHORD_DAMAGE.set(previous);
+        }
+    }
+
+    public static void triggerDomainBladeResonance(ServerPlayer player, ChordRelicType blade,
+                                                   List<ChordRelicType> orderedChain,
+                                                   LivingEntity target, Vec3 center, float baseDamage) {
+        if (player == null || blade == null || target == null || !target.isAlive()) {
+            return;
+        }
+        List<ChordRelicType> chain = orderedChain != null && !orderedChain.isEmpty()
+                ? List.copyOf(orderedChain) : List.of(blade);
+        int startDepth = chain.indexOf(blade);
+        if (startDepth < 0) {
+            chain = List.of(blade);
+            startDepth = 0;
+        }
+        TriggerOptions options = new TriggerOptions();
+        options.source = TriggerSource.DOMAIN_RESONANCE;
+        options.rootAttackId = nextRootAttackId();
+        options.chainOverride = chain;
+        options.startDepth = startDepth;
+        options.inheritedColor = ChordRelicType.SEVERED_COURT.primaryColor();
+        options.inheritedDomainOrdinal = ChordRelicType.SEVERED_COURT.domain().ordinal();
+        options.scale = 1.0F;
+        options.procMult = 1.0F;
+        options.bonusDamageMultiplier = 1.0F;
+        options.bladeDamageMultiplier = 1.0F;
+        options.branchBudget = Math.max(0, ChordConfig.severedCourtResonanceBudget());
+        options.isSpine = true;
+        options.forbidOverdriveCharge = true;
+        options.forbidSpindleCharge = true;
+        options.remainingDepth = 1;
+        options.bypassCooldown = true;
+        options.resetCooldown = false;
+        Vec3 hitPos = center != null ? center : target.getBoundingBox().getCenter();
+        triggerWithOptions(player, hitPos, target, baseDamage, options);
+    }
+
+    /**
+     * Shared autonomous-effect damage helper. Never feeds Overdrive or Spindle charge.
+     */
+    public static boolean dealEffectDamage(@Nullable ServerPlayer player, LivingEntity target,
+                                           float rawAmount, boolean resetInvulnerability) {
+        if (target == null || !target.isAlive() || rawAmount <= 0.0F) {
+            return false;
+        }
+        float finalAmount = rawAmount * (float) ChordConfig.globalDamageMultiplier();
+        boolean previous = IN_CHORD_DAMAGE.get();
+        IN_CHORD_DAMAGE.set(Boolean.TRUE);
+        try {
+            if (resetInvulnerability) {
+                target.invulnerableTime = 0;
+            }
+            if (player != null && player.level() instanceof ServerLevel level) {
+                return target.hurt(level.damageSources().indirectMagic(player, player), finalAmount);
+            }
+            return target.hurt(target.level().damageSources().magic(), finalAmount);
+        } catch (Throwable t) {
+            ChordMod.LOGGER.warn("[Chord] Autonomous Chord damage failed: {}", t.toString());
+            return false;
+        } finally {
+            IN_CHORD_DAMAGE.set(previous);
+        }
+    }
+
+    public static void executeSpindleFire(ServerPlayer player, ChordSpindleManager.SpindleState state) {
+        if (player == null || state == null || !ChordSpindleManager.validateCore(player, state)) {
+            return;
+        }
+        if (!(player.level() instanceof ServerLevel level)) {
+            return;
+        }
+        int maxStacks = Math.max(1, ChordConfig.spindleMaxStacks());
+        float ratio = Math.max(0.0F, Math.min(1.0F, state.layers / (float) maxStacks));
+        Vec3 origin = player.getEyePosition();
+        Vec3 look = resolveLookDirection(player);
+        Vec3 end = origin.add(look.scale(ChordConfig.spindleBeamRange()));
+        float beamScale = Math.max(0.6F, Math.min(1.8F, 0.6F + 1.2F * ratio));
+        S2CChordFxPacket packet = new S2CChordFxPacket(
+                S2CChordFxPacket.FX_HOLLOW_SPINDLE_BEAM,
+                origin.x, origin.y, origin.z,
+                end.x, end.y, end.z,
+                ChordRelicType.HOLLOW_SPINDLE.primaryColor(),
+                ChordRelicType.HOLLOW_SPINDLE.secondaryColor(),
+                (byte) ChordRelicType.HOLLOW_SPINDLE.domain().ordinal(),
+                (byte) state.inheritedDomainOrdinal,
+                beamScale, 28, state.layers);
+        ChordNetwork.sendFxNearby(level, origin, packet);
+        playLevelSound(level, origin, SoundEvents.BEACON_POWER_SELECT, 0.85F, 0.8F + ratio * 0.5F);
+        playLevelSound(level, origin, SoundEvents.AMETHYST_BLOCK_RESONATE, 0.9F, 0.65F + ratio * 0.35F);
+
+        double beamRadius = ChordConfig.spindleBeamBaseRadius()
+                + ChordConfig.spindleBeamRadiusPerRatio() * ratio;
+        List<LivingEntity> victims = findTargetsAlongSegmentForPlayer(player, level,
+                origin, end, Math.max(0.3D, beamRadius));
+        float beamDamage = state.baseDamage * (float) ChordConfig.spindleDamageMultiplier() * ratio;
+        for (LivingEntity victim : victims) {
+            if (victim == null || !victim.isAlive()) {
+                continue;
+            }
+            applySpindleBeamDamage(player, level, victim, beamDamage);
+            double distance = Math.sqrt(victim.position().distanceToSqr(origin));
+            int delay = 2 + (int) Math.round(distance * 1.5D);
+            Vec3 hitPos = victim.getBoundingBox().getCenter();
+            scheduleForPlayer(player, delay, () -> {
+                if (!player.isAlive() || state.ticket == null) {
+                    return;
+                }
+                ChordChainDispatcher.advance(state.ticket, player,
+                        victim != null && victim.isAlive() ? victim : null, hitPos,
+                        Math.max(0, ChordConfig.branchBudget()), state.baseDamage);
+            });
+        }
+    }
+
+    private static void applySpindleBeamDamage(ServerPlayer player, ServerLevel level,
+                                               LivingEntity target, float amount) {
+        if (target == null || !target.isAlive() || amount <= 0.0F) {
+            return;
+        }
+        float finalAmount = amount * (float) ChordConfig.globalDamageMultiplier();
+        boolean previous = IN_CHORD_DAMAGE.get();
+        IN_CHORD_DAMAGE.set(Boolean.TRUE);
+        try {
+            target.invulnerableTime = 0;
+            target.hurt(level.damageSources().indirectMagic(player, player), finalAmount);
+        } catch (Throwable t) {
+            ChordMod.LOGGER.warn("[Chord] Hollow Spindle beam damage failed: {}", t.toString());
+        } finally {
+            IN_CHORD_DAMAGE.set(previous);
+        }
+    }
+
+    public static List<LivingEntity> findTargetsAlongSegmentForPlayer(ServerPlayer player,
+                                                                      ServerLevel level,
+                                                                      Vec3 start, Vec3 end,
+                                                                      double radius) {
+        double r = Math.max(0.1D, radius);
+        AABB box = new AABB(
+                Math.min(start.x, end.x) - r, Math.min(start.y, end.y) - r, Math.min(start.z, end.z) - r,
+                Math.max(start.x, end.x) + r, Math.max(start.y, end.y) + r, Math.max(start.z, end.z) + r);
+        List<LivingEntity> result = new ArrayList<>();
+        for (LivingEntity entity : level.getEntitiesOfClass(LivingEntity.class, box,
+                e -> isValidTargetForPlayer(player, e))) {
+            if (distanceToSegmentSq(entity.getBoundingBox().getCenter(), start, end) <= r * r
+                    || distanceToSegmentSq(entity.position(), start, end) <= r * r) {
+                result.add(entity);
+            }
+        }
+        result.sort(Comparator.comparingDouble(e -> e.position().distanceToSqr(start)));
+        return result;
+    }
+
+    private static void scheduleForPlayer(ServerPlayer player, int delayTicks, Runnable action) {
+        if (player == null || action == null) {
+            return;
+        }
+        PENDING_TASKS.computeIfAbsent(player.getUUID(), key -> new ArrayDeque<>())
+                .addLast(new PendingTask(serverTick + Math.max(0, delayTicks), action));
+    }
+
+    private static void playLevelSound(ServerLevel level, Vec3 pos, SoundEvent sound,
+                                       float volume, float pitch) {
+        if (level == null || pos == null || sound == null) {
+            return;
+        }
+        float adjustedVolume = volume * (float) ChordConfig.soundVolumeMultiplier();
+        if (adjustedVolume <= 0.0F) {
+            return;
+        }
+        level.playSound(null, pos.x, pos.y, pos.z, sound, SoundSource.PLAYERS, adjustedVolume, pitch);
     }
 
     private static Vec3 resolveHorizontalDirection(ChainContext ctx, Vec3 origin,
@@ -2657,6 +5674,9 @@ public final class ChordPipelineEngine {
         if (entity == null || !entity.isAlive() || entity.isSpectator() || entity == ctx.player || entity instanceof Player) {
             return false;
         }
+        if (ChordRevenantManager.isFriendlyServant(entity)) {
+            return false;
+        }
         if (entity instanceof TamableAnimal tamable
                 && tamable.isTame()
                 && ctx.player.getUUID().equals(tamable.getOwnerUUID())) {
@@ -2760,6 +5780,25 @@ public final class ChordPipelineEngine {
         LivingEntity primaryTarget;
     }
 
+    private static final class CrimsonBrandState {
+        final LivingEntity target;
+        ServerPlayer owner;
+        int stacks;
+        long expireTick;
+        long nextBleedTick;
+        float baseDamage;
+
+        CrimsonBrandState(LivingEntity target, ServerPlayer owner, int stacks,
+                          long expireTick, long nextBleedTick, float baseDamage) {
+            this.target = target;
+            this.owner = owner;
+            this.stacks = stacks;
+            this.expireTick = expireTick;
+            this.nextBleedTick = nextBleedTick;
+            this.baseDamage = baseDamage;
+        }
+    }
+
     private static final class RunState {
         final AtomicInteger branchBudget;
         @Nullable
@@ -2769,6 +5808,7 @@ public final class ChordPipelineEngine {
         final boolean isEcho;
         float totalHealed = 0.0F;
         int totalControlApps = 0;
+        boolean airSwingGateBlocked = false;
 
         RunState(int branchBudget, @Nullable LivingEntity primaryTarget, boolean isEcho) {
             this.branchBudget = new AtomicInteger(branchBudget);
@@ -2807,14 +5847,38 @@ public final class ChordPipelineEngine {
         final boolean isSpine;
         final float procMult;
         final boolean alreadyBudgeted;
+        final long rootAttackId;
+        final TriggerSource source;
+        int overrideInheritedColor;
+        float bladeDamageMultiplier;
+        final boolean forbidOverdriveCharge;
+        final boolean forbidSpindleCharge;
+        final boolean forbidRevenantInfect;
+        final int remainingDepth;
         float nextPowerMult = 1.0F;
         float nextScaleMult = 1.0F;
+        float nextBonusDamageMultiplier = 1.0F;
+        final int asyncGeneration;
+        final int chainOffset;
+        final List<ChordRelicType> ticketSnapshot;
+        final ChordChainTicket.RootBudget rootBudget;
+        final int endExclusive;
+        @Nullable
+        final ChainAnchor anchor;
 
         ChainContext(RunState run, List<ChordRelicType> chain, ServerPlayer player, ServerLevel level,
                      Vec3 pos, @Nullable Vec3 prevPos, float scale,
                      int inheritedColor, int inheritedDomainOrdinal,
                      float baseDamage, @Nullable LivingEntity preferredTarget, int depth, boolean isSpine,
-                     float procMult, boolean alreadyBudgeted) {
+                     float procMult, boolean alreadyBudgeted,
+                     long rootAttackId, TriggerSource source,
+                     float nextBonusDamageMultiplier, int overrideInheritedColor,
+                     float bladeDamageMultiplier, boolean forbidOverdriveCharge,
+                     boolean forbidSpindleCharge, boolean forbidRevenantInfect,
+                     int remainingDepth, int asyncGeneration, int chainOffset,
+                     @Nullable List<ChordRelicType> ticketSnapshot,
+                     ChordChainTicket.RootBudget rootBudget, int endExclusive,
+                     @Nullable ChainAnchor anchor) {
             this.run = run;
             this.chain = chain;
             this.player = player;
@@ -2830,6 +5894,21 @@ public final class ChordPipelineEngine {
             this.isSpine = isSpine;
             this.procMult = procMult;
             this.alreadyBudgeted = alreadyBudgeted;
+            this.rootAttackId = rootAttackId;
+            this.source = source;
+            this.nextBonusDamageMultiplier = Math.max(1.0F, nextBonusDamageMultiplier);
+            this.overrideInheritedColor = overrideInheritedColor;
+            this.bladeDamageMultiplier = Math.max(1.0F, bladeDamageMultiplier);
+            this.forbidOverdriveCharge = forbidOverdriveCharge;
+            this.forbidSpindleCharge = forbidSpindleCharge;
+            this.forbidRevenantInfect = forbidRevenantInfect;
+            this.remainingDepth = remainingDepth;
+            this.asyncGeneration = Math.max(0, asyncGeneration);
+            this.chainOffset = Math.max(0, chainOffset);
+            this.ticketSnapshot = ticketSnapshot == null ? chain : ticketSnapshot;
+            this.rootBudget = rootBudget;
+            this.endExclusive = Math.min(endExclusive, this.chainOffset + chain.size());
+            this.anchor = anchor;
         }
     }
 }

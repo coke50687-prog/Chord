@@ -1,0 +1,20 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " C ",
+    "CRC",
+    " C "
+  ],
+  "key": {
+    "C": {
+      "item": "minecraft:chain"
+    },
+    "R": {
+      "item": "minecraft:nether_wart_block"
+    }
+  },
+  "result": {
+    "item": "chord:crimson_tether",
+    "count": 1
+  }
+}

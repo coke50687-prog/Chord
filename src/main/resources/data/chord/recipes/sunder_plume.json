@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " F ",
+    "GFG",
+    " C "
+  ],
+  "key": {
+    "F": {
+      "item": "minecraft:feather"
+    },
+    "G": {
+      "item": "minecraft:glowstone_dust"
+    },
+    "C": {
+      "item": "minecraft:phantom_membrane"
+    }
+  },
+  "result": {
+    "item": "chord:sunder_plume",
+    "count": 1
+  }
+}

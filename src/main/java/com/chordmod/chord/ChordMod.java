@@ -3,11 +3,22 @@ package com.chordmod.chord;
 import com.chordmod.chord.config.ChordConfig;
 import com.chordmod.chord.core.ChordAvatarManager;
 import com.chordmod.chord.core.ChordBellManager;
+import com.chordmod.chord.core.ChordBeeSwarmManager;
+import com.chordmod.chord.core.ChordCompanionManager;
+import com.chordmod.chord.core.ChordControlManager;
+import com.chordmod.chord.core.ChordEcosystemManager;
+import com.chordmod.chord.core.ChordFlailManager;
 import com.chordmod.chord.core.ChordLootHandler;
 import com.chordmod.chord.core.ChordPipelineEngine;
 import com.chordmod.chord.core.ChordOverdriveManager;
+import com.chordmod.chord.core.ChordRevenantManager;
+import com.chordmod.chord.core.ChordSandstormManager;
+import com.chordmod.chord.core.ChordSunderManager;
+import com.chordmod.chord.core.ChordTieredBladeManager;
+import com.chordmod.chord.core.ChordV090BladeManager;
 import com.chordmod.chord.network.ChordNetwork;
 import com.chordmod.chord.registry.ChordCommands;
+import com.chordmod.chord.registry.ChordEntities;
 import com.chordmod.chord.registry.ChordItems;
 import com.mojang.logging.LogUtils;
 import net.minecraftforge.api.distmarker.Dist;
@@ -27,6 +38,7 @@ public class ChordMod {
         ChordConfig.register();
         IEventBus modBus = FMLJavaModLoadingContext.get().getModEventBus();
         ChordItems.register(modBus);
+        ChordEntities.register(modBus);
         ChordNetwork.register();
         MinecraftForge.EVENT_BUS.register(ChordOverdriveManager.class);
         MinecraftForge.EVENT_BUS.register(ChordPipelineEngine.class);
@@ -34,6 +46,16 @@ public class ChordMod {
         MinecraftForge.EVENT_BUS.register(ChordBellManager.class);
         MinecraftForge.EVENT_BUS.register(ChordLootHandler.class);
         MinecraftForge.EVENT_BUS.register(ChordCommands.class);
+        MinecraftForge.EVENT_BUS.register(ChordRevenantManager.class);
+        MinecraftForge.EVENT_BUS.register(ChordEcosystemManager.class);
+        MinecraftForge.EVENT_BUS.register(ChordBeeSwarmManager.class);
+        MinecraftForge.EVENT_BUS.register(ChordSunderManager.class);
+        MinecraftForge.EVENT_BUS.register(ChordControlManager.class);
+        MinecraftForge.EVENT_BUS.register(ChordSandstormManager.class);
+        MinecraftForge.EVENT_BUS.register(ChordTieredBladeManager.class);
+        MinecraftForge.EVENT_BUS.register(ChordV090BladeManager.class);
+        MinecraftForge.EVENT_BUS.register(ChordCompanionManager.class);
+        MinecraftForge.EVENT_BUS.register(ChordFlailManager.class);
         initClientSafely(modBus);
     }
 

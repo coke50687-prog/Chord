@@ -10,7 +10,7 @@ import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
 public final class ChordNetwork {
-    public static final String PROTOCOL_VERSION = "2.0.0";
+    public static final String PROTOCOL_VERSION = "2.6.0";
 
     public static final SimpleChannel CHANNEL = NetworkRegistry.ChannelBuilder
             .named(new ResourceLocation(ChordMod.MOD_ID, "fx"))
@@ -33,6 +33,21 @@ public final class ChordNetwork {
                 .decoder(S2CChordHudStatePacket::decode)
                 .consumerMainThread(S2CChordHudStatePacket::handle)
                 .add();
+        CHANNEL.messageBuilder(C2SChordAirSwingPacket.class, 2)
+                .encoder(C2SChordAirSwingPacket::encode)
+                .decoder(C2SChordAirSwingPacket::decode)
+                .consumerMainThread(C2SChordAirSwingPacket::handle)
+                .add();
+        CHANNEL.messageBuilder(S2CChordBeeSwarmPacket.class, 3)
+                .encoder(S2CChordBeeSwarmPacket::encode)
+                .decoder(S2CChordBeeSwarmPacket::decode)
+                .consumerMainThread(S2CChordBeeSwarmPacket::handle)
+                .add();
+        CHANNEL.messageBuilder(S2CChordCompanionSnapshotPacket.class, 4)
+                .encoder(S2CChordCompanionSnapshotPacket::encode)
+                .decoder(S2CChordCompanionSnapshotPacket::decode)
+                .consumerMainThread(S2CChordCompanionSnapshotPacket::handle)
+                .add();
     }
 
     public static void sendFxNearby(ServerLevel level, Vec3 pos, S2CChordFxPacket packet) {
@@ -49,5 +64,17 @@ public final class ChordNetwork {
             return;
         }
         CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), packet);
+    }
+
+    /** Broadcasts a persistent companion snapshot to all viewers within 64 blocks. */
+    public static void sendCompanionSnapshotNearby(ServerLevel level, Vec3 pos,
+                                                   S2CChordCompanionSnapshotPacket packet) {
+        if (level == null || pos == null || packet == null) {
+            return;
+        }
+        CHANNEL.send(PacketDistributor.NEAR.with(() ->
+                        new PacketDistributor.TargetPoint(pos.x, pos.y, pos.z, 64.0D,
+                                level.dimension())),
+                packet);
     }
 }

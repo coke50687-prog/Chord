@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " H ",
+    "HBH",
+    " F "
+  ],
+  "key": {
+    "H": {
+      "item": "minecraft:honeycomb_block"
+    },
+    "B": {
+      "item": "minecraft:bee_nest"
+    },
+    "F": {
+      "item": "minecraft:blaze_powder"
+    }
+  },
+  "result": {
+    "item": "chord:fury_hive",
+    "count": 1
+  }
+}

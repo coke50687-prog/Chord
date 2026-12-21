@@ -13,5 +13,8 @@ Thumbs.db
 
 # Local promo studio scripts & internal brainstorming notes
 promo/
+.bridge/
 IDEAS_POOL.md
 IDEAS_v020.md
+POLISH_LIST.md
+docs/IDEAS_ARCHIVE.md

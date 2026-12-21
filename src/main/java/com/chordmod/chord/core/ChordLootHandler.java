@@ -18,7 +18,8 @@ import java.util.Set;
  *
  * <p>Enabled by default and fully switchable through {@code [loot]} config for modpack
  * authors. Each matched table receives one named pool with a single random-chance roll,
- * containing every Chord relic (weight 2) and the Overdrive Key (weight 3).</p>
+ * containing every Chord relic (weight 2, automatically covering all 64 relics) and the
+ * Overdrive Key (weight 3).</p>
  */
 public final class ChordLootHandler {
     private static final String POOL_NAME = "chord_relic_chest_pool";

@@ -55,8 +55,10 @@ public final class ChordCommands {
             }
         }
         player.getInventory().add(new ItemStack(ChordItems.OVERDRIVE_KEY.get()));
+        player.getInventory().add(new ItemStack(ChordItems.STAR_CHAIN_FLAIL.get()));
+        int relicCount = ChordRelicType.values().length;
         source.sendSuccess(() -> Component.literal(
-                "[Chord] 已发放全套 30 件弦饰品与 1 把满弦音钥。"), false);
+                "[Chord] 已发放全套 " + relicCount + " 件弦饰品、1 把满弦音钥与 1 把共鸣星链锤。"), false);
         return 1;
     }
 
@@ -66,11 +68,109 @@ public final class ChordCommands {
             source.sendFailure(Component.literal("[Chord] 该指令只能由玩家执行。"));
             return 0;
         }
+        if (domainArg != null && (domainArg.trim().equalsIgnoreCase("blade")
+                || domainArg.trim().equalsIgnoreCase("blades")
+                || domainArg.trim().equals("刃"))) {
+            int given = 0;
+            for (ChordRelicType type : ChordRelicType.values()) {
+                if (!type.isBlade() && type != ChordRelicType.SEVERED_COURT) {
+                    continue;
+                }
+                Item item = ChordItems.relicItem(type);
+                if (item != null) {
+                    player.getInventory().add(new ItemStack(item));
+                    given++;
+                }
+            }
+            int count = given;
+            source.sendSuccess(() -> Component.literal(
+                    "[Chord] 已发放全部刃类饰品与断律庭，共 " + count + " 件。"), false);
+            return 1;
+        }
+        if (domainArg != null && (domainArg.trim().equalsIgnoreCase("animal")
+                || domainArg.trim().equalsIgnoreCase("animals")
+                || domainArg.trim().equals("兽")
+                || domainArg.trim().equals("兽潮"))) {
+            int given = 0;
+            for (ChordRelicType type : ChordRelicType.values()) {
+                if (!type.isAnimal()) {
+                    continue;
+                }
+                Item item = ChordItems.relicItem(type);
+                if (item != null) {
+                    player.getInventory().add(new ItemStack(item));
+                    given++;
+                }
+            }
+            int count = given;
+            source.sendSuccess(() -> Component.literal(
+                    "[Chord] 已发放全部兽潮动物类饰品，共 " + count + " 件。"), false);
+            return 1;
+        }
+        if (domainArg != null && (domainArg.trim().equalsIgnoreCase("desert")
+                || domainArg.trim().equalsIgnoreCase("deserts")
+                || domainArg.trim().equals("沙")
+                || domainArg.trim().equals("大漠")
+                || domainArg.trim().equals("沙暴"))) {
+            int given = 0;
+            for (ChordRelicType type : ChordRelicType.values()) {
+                if (!type.isDesert()) {
+                    continue;
+                }
+                Item item = ChordItems.relicItem(type);
+                if (item != null) {
+                    player.getInventory().add(new ItemStack(item));
+                    given++;
+                }
+            }
+            int count = given;
+            source.sendSuccess(() -> Component.literal(
+                    "[Chord] 已发放全部大漠沙暴类饰品，共 " + count + " 件。"), false);
+            return 1;
+        }
+        if (domainArg != null && (domainArg.trim().equalsIgnoreCase("tiered")
+                || domainArg.trim().equalsIgnoreCase("tier")
+                || domainArg.trim().equalsIgnoreCase("tiered_blades")
+                || domainArg.trim().equals("阶梯")
+                || domainArg.trim().equals("阶梯刃"))) {
+            int given = 0;
+            for (ChordRelicType type : List.of(ChordRelicType.BREAKER_CLEAVE,
+                    ChordRelicType.EXCALIBUR_ARC, ChordRelicType.TRUE_UMBRAL_DISC)) {
+                Item item = ChordItems.relicItem(type);
+                if (item != null) {
+                    player.getInventory().add(new ItemStack(item));
+                    given++;
+                }
+            }
+            int count = given;
+            source.sendSuccess(() -> Component.literal(
+                    "[Chord] 已发放全部阶梯刃类饰品，共 " + count + " 件。"), false);
+            return 1;
+        }
+        if (domainArg != null && (domainArg.trim().equalsIgnoreCase("zenith")
+                || domainArg.trim().equalsIgnoreCase("v090")
+                || domainArg.trim().equals("终章"))) {
+            int given = 0;
+            for (ChordRelicType type : List.of(ChordRelicType.TRUE_EXCALIBUR_ARC,
+                    ChordRelicType.TERRA_BLADE, ChordRelicType.HORSEMAN_BLADE,
+                    ChordRelicType.FESTIVE_BLADE, ChordRelicType.STAR_WRATH,
+                    ChordRelicType.MEOW_PRISM, ChordRelicType.ZENITH_CHORUS)) {
+                Item item = ChordItems.relicItem(type);
+                if (item != null) {
+                    player.getInventory().add(new ItemStack(item));
+                    given++;
+                }
+            }
+            int count = given;
+            source.sendSuccess(() -> Component.literal(
+                    "[Chord] 已发放全部终章终极剑系饰品，共 " + count + " 件。"), false);
+            return 1;
+        }
         ChordDomain domain = resolveDomain(domainArg);
         if (domain == null) {
             source.sendFailure(Component.literal(
                     "[Chord] 未知弦系： " + domainArg
-                            + "（可用：celestial|botanic|life|elemental|mecha|xia|radiant）"));
+                            + "（可用：celestial|botanic|life|elemental|mecha|xia|radiant|abyssal|animal|blade|desert|tiered|zenith|v090|终章）"));
             return 0;
         }
         int given = 0;

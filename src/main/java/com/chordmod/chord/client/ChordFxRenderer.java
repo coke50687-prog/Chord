@@ -6,6 +6,7 @@ import com.chordmod.chord.network.S2CChordFxPacket;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.*;
 import net.minecraft.client.Minecraft;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
@@ -26,6 +27,9 @@ public final class ChordFxRenderer {
         final long start;
         long end;
         long renewed;
+        long hiddenUntil;
+        Vec3 lastHead;
+        boolean trailing;
         double oldScale;
         int oldBase, oldEdge;
 
@@ -58,6 +62,8 @@ public final class ChordFxRenderer {
     private static long lifetime(S2CChordFxPacket packet) {
         if (packet.fxType == FX_OVERDRIVE_BURST) return 24;
         return (long)packet.durationTicks + switch (packet.fxType) {
+            case FX_TRUE_UMBRAL_DISC -> 4;
+            case FX_MEOW_TRAIL -> 3;
             case FX_STARFALL_METEOR -> 12;
             case FX_BURST_ORB, FX_BURST_DROPLET -> 7;
             case FX_DANDELION_SPORE -> 8;
@@ -73,18 +79,61 @@ public final class ChordFxRenderer {
         checkWorld();
         if (world == null || packet.durationTicks <= 0 || !(packet.scale > 0)) return;
         long end = clock + lifetime(packet);
-        if (packet.fxType == FX_DIVINE_AVATAR_AURA || packet.fxType == FX_GOLDEN_BELL_AURA) {
+        if (packet.fxType == FX_CRIMSON_BRAND_SLASH && packet.seed != 0)
+            ACTIVE.removeIf(l -> l.packet.fxType == packet.fxType && l.packet.seed != 0
+                    && ((l.packet.seed ^ packet.seed) & 0xFFFFFF) == 0);
+        if (packet.fxType == FX_SPORE_LANTERN_POP)
+            ACTIVE.removeIf(l -> l.packet.fxType == FX_SPORE_LANTERN_IDLE && l.packet.seed == packet.seed);
+        if (packet.fxType == FX_ABYSSAL_TENDRIL_SLAM) {
+            for (Live l : ACTIVE) {
+                if (l.packet.seed != packet.seed) continue;
+                if (packet.fxType == FX_ABYSSAL_TENDRIL_SLAM && l.packet.fxType == FX_ABYSSAL_TENDRIL_IDLE)
+                    l.hiddenUntil = end;
+            }
+        }
+        if (packet.fxType == FX_MEOW_TRAIL) {
+            // FX 93 has no owner id. Only join segments sharing an endpoint.
+            for (var l : ACTIVE) {
+                var prev = l.packet;
+                if (prev.fxType == FX_MEOW_TRAIL && clock-l.start <= 2
+                        && new Vec3(prev.toX,prev.toY,prev.toZ).distanceToSqr(packet.x,packet.y,packet.z)<.003)
+                    l.trailing = true;
+            }
+        }
+        if (packet.fxType == FX_HORSEMAN_PUMPKIN)
+            ACTIVE.removeIf(l -> l.packet.fxType == packet.fxType && l.packet.seed == packet.seed);
+        if (persistent(packet.fxType)) {
+            int mask = packet.fxType == FX_GRAVE_PACT_AURA || packet.fxType == FX_FEAR_MARK ? 0xFFFFFF : -1;
+            for (Live l : ACTIVE) {
+                if (l.packet.fxType == packet.fxType && ((l.packet.seed ^ packet.seed) & mask) == 0) {
+                    l.renew(packet,end);
+                    return;
+                }
+            }
+        }
+        if (packet.fxType == FX_HOLLOW_SPINDLE_ORB) {
+            // The server broadcasts the full stack immediately before firing.
+            if (packet.scale >= 1) end = clock+1;
+            for (Live live : ACTIVE) {
+                if (live.packet.fxType == packet.fxType && ((live.packet.seed ^ packet.seed) & 0xFFFFFF) == 0) {
+                    live.renew(packet,end);
+                    live.end = end; // Remaining time, never restart the countdown.
+                    return;
+                }
+            }
+        } else if (packet.fxType == FX_DIVINE_AVATAR_AURA || packet.fxType == FX_GOLDEN_BELL_AURA) {
             for (Live live : ACTIVE) {
                 if (live.packet.fxType == packet.fxType && live.packet.seed == packet.seed) {
                     live.renew(packet,end);
                     return;
                 }
             }
-        } else if (packet.fxType != FX_GOLDEN_BELL_RIPPLE && ChordConfig.clientEnableFxCoalescing()) {
+        } else if (packet.fxType < FX_SEVERED_COURT_DOMAIN && packet.fxType != FX_GOLDEN_BELL_RIPPLE && ChordConfig.clientEnableFxCoalescing()) {
             for (var it = ACTIVE.descendingIterator(); it.hasNext();) {
                 Live live = it.next();
                 if (clock-live.start > 5) break;
                 var old = live.packet;
+                if (packet.fxType == FX_MYRIAD_SWORDS) continue;
                 if (packet.fxType == FX_ETHEREAL_BLADES && old.seed != packet.seed) continue;
                 if (old.fxType != packet.fxType || old.primaryColor != packet.primaryColor
                         || old.inheritedColor != packet.inheritedColor) continue;
@@ -99,8 +148,24 @@ public final class ChordFxRenderer {
             }
         }
         int cap = ChordConfig.clientMaxActiveFx();
-        while (ACTIVE.size() >= cap) ACTIVE.removeFirst();
-        ACTIVE.addLast(new Live(packet,clock,end));
+        while (ACTIVE.size() >= cap) {
+            Live victim = null;
+            for (Live live : ACTIVE) {
+                if (live.packet.fxType != FX_SEVERED_COURT_DOMAIN && live.packet.fxType != FX_HOLLOW_SPINDLE_ORB) {
+                    victim = live;
+                    break;
+                }
+            }
+            if (victim == null) ACTIVE.removeFirst();
+            else ACTIVE.remove(victim);
+        }
+        Live added = new Live(packet,clock,end);
+        if (packet.fxType == FX_ABYSSAL_TENDRIL_IDLE) {
+            for (Live l : ACTIVE)
+                if (l.packet.fxType == FX_ABYSSAL_TENDRIL_SLAM && l.packet.seed == packet.seed)
+                    added.hiddenUntil = l.end;
+        }
+        ACTIVE.addLast(added);
     }
 
     private static void checkWorld() {
@@ -146,31 +211,69 @@ public final class ChordFxRenderer {
             RenderSystem.disableCull();
             RenderSystem.setShaderColor(1, 1, 1, 1);
             RenderSystem.setShader(GameRenderer::getPositionColorShader);
+            var overlays = new java.util.ArrayList<ChordFxRenderer>();
             var ink = new java.util.ArrayList<ChordFxRenderer>();
             var light = new java.util.ArrayList<ChordFxRenderer>(ACTIVE.size());
             float partial = event.getPartialTick();
             for (Live live : ACTIVE) {
-                boolean aura = live.packet.fxType == FX_DIVINE_AVATAR_AURA
+                if (live.hiddenUntil > clock) continue;
+                boolean aura = persistent(live.packet.fxType) || live.packet.fxType == FX_DIVINE_AVATAR_AURA
                         || live.packet.fxType == FX_GOLDEN_BELL_AURA;
                 double age = aura ? clock-live.start+partial : live.age(partial);
                 var fx = new ChordFxRenderer(buffer, event.getPoseStack().last().pose(),
                         event.getCamera().getPosition(), live, age, partial);
+                if (live.packet.fxType >= FX_SANDMAW_CLAMP && live.packet.fxType <= FX_MAGMA_CRATER)
+                    fx.opacity = smooth((live.end-clock-partial)/(live.packet.fxType==FX_GLACIER_SURGE ? 10 : 4));
                 if (aura) fx.opacity = smooth(age/5)*smooth((live.end-clock-partial)/6);
+                if (fx.overlayOnly()) {
+                    overlays.add(fx);
+                    continue;
+                }
+                if (fx.p.fxType == FX_SINGULARITY_WELL) overlays.add(fx);
                 if (fx.inkAnchor() != null) ink.add(fx);
                 light.add(fx);
+            }
+            if (light.stream().anyMatch(f -> f.p.fxType == FX_ZENITH_ORBIT)) {
+                ChordZenithSwordPool.beginFrame();
+                int texture = RenderSystem.getShaderTexture(0);
+                for (var fx : light) {
+                    if (fx.p.fxType != FX_ZENITH_ORBIT || fx.globalOpacity <= 0) continue;
+                    Vec3 tangent = fx.orbit(fx.t+.003).subtract(fx.orbit(fx.t-.003)).normalize();
+                    fx.itemRendered = ChordZenithSwordPool.draw(event.getPoseStack(),fx.orbit(fx.t),
+                            tangent,(float)(1.54*fx.s),fx.p.seed&15,(int)(clock-floor(fx.elapsed)));
+                }
+                RenderSystem.setShaderTexture(0,texture);
+                RenderSystem.setShader(GameRenderer::getPositionColorShader);
+                RenderSystem.enableBlend();
+                RenderSystem.enableDepthTest();
+                RenderSystem.depthMask(false);
+                RenderSystem.disableCull();
             }
             if (!ink.isEmpty()) {
                 ink.sort(java.util.Comparator.comparingDouble(ChordFxRenderer::inkDistance).reversed());
                 RenderSystem.blendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
                 pass(buffer, ink, true, partial);
+                slashPasses(buffer, ink);
             }
             RenderSystem.blendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
             pass(buffer, light, false, partial);
+            if (!overlays.isEmpty()) {
+                for (var fx : overlays) fx.overlay = true;
+                RenderSystem.disableDepthTest();
+                try {
+                    RenderSystem.blendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+                    pass(buffer, overlays, true, partial);
+                    RenderSystem.blendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+                    pass(buffer, overlays, false, partial);
+                } finally {
+                    RenderSystem.enableDepthTest();
+                }
+            }
         } finally {
             RenderSystem.setShader(() -> shader);
             RenderSystem.setShaderColor(color[0], color[1], color[2], color[3]);
             RenderSystem.depthMask(mask);
-            if (!depth) RenderSystem.disableDepthTest();
+            if (depth) RenderSystem.enableDepthTest(); else RenderSystem.disableDepthTest();
             RenderSystem.blendFuncSeparate(src, dst, srcA, dstA);
             if (blend) RenderSystem.enableBlend(); else RenderSystem.disableBlend();
             if (cull) RenderSystem.enableCull(); else RenderSystem.disableCull();
@@ -184,8 +287,10 @@ public final class ChordFxRenderer {
     private final Matrix4f matrix;
     private final S2CChordFxPacket p;
     private final Vec3 from, to, axis, right, up;
+    private Vec3 home;
     private final double age, t, s, phase;
     private final int base, rim;
+    private final double elapsed, remainingFraction;
     private final double globalOpacity;
     private final boolean compact;
     private double opacity = 1;
@@ -197,16 +302,63 @@ public final class ChordFxRenderer {
         this.out = out;
         this.matrix = matrix;
         this.p = p;
+        trailing = live.trailing;
         this.age = age;
         this.globalOpacity = ChordConfig.clientFxOpacityMultiplier();
         compact = ACTIVE.size() >= max(24, (int)(ChordConfig.clientMaxActiveFx() * 0.72));
         t = min(1, age / (p.fxType == FX_OVERDRIVE_BURST ? 24 : p.durationTicks));
         s = live.oldScale+(p.scale-live.oldScale)*blend;
         phase = (p.seed & 65535) * TAU / 65536;
-        from = new Vec3(p.x,p.y,p.z).subtract(camera);
+        elapsed = clock-live.start+partial;
+        remainingFraction = max(0,1-elapsed/(live.end-live.start));
+        Vec3 origin = new Vec3(p.x,p.y,p.z);
+        if (p.fxType == FX_EXCALIBUR_AEGIS) {
+            var owner = Minecraft.getInstance().level.getEntity(p.seed);
+            if (owner instanceof net.minecraft.world.entity.player.Player && owner.isAlive())
+                origin = owner.getPosition(partial);
+        }
+        if (p.fxType == FX_HOLLOW_SPINDLE_ORB) {
+            var owner = Minecraft.getInstance().level.getEntity(p.seed & 0xFFFFFF);
+            if (owner instanceof net.minecraft.world.entity.player.Player player && player.isAlive()) {
+                origin = player.getEyePosition(partial).add(player.getViewVector(partial).scale(.78))
+                        .add(0,1.08+.045*sin(elapsed*.25),0);
+            }
+        }
+        if (p.fxType == FX_GRAVE_PACT_AURA || p.fxType == FX_SUNDER_PLUME_MARK || p.fxType == FX_CRIMSON_RETURN_BAT) {
+            var entity = Minecraft.getInstance().level.getEntity(p.fxType == FX_SUNDER_PLUME_MARK ? p.seed : p.seed & 0xFFFFFF);
+            home = origin.subtract(camera);
+            if (entity != null && entity.isAlive()) {
+                Vec3 feet = entity.getPosition(partial);
+                Vec3 chest = feet.add(0,entity.getBbHeight()*.62,0);
+                if (p.fxType == FX_GRAVE_PACT_AURA) origin = feet;
+                else if (p.fxType == FX_CRIMSON_RETURN_BAT) home = chest.subtract(camera);
+                else origin = chest.add(camera.subtract(chest).normalize().scale(.14+entity.getBbWidth()*.55));
+            } else if (p.fxType != FX_CRIMSON_RETURN_BAT && elapsed>4) {
+                live.end = min(live.end,clock+1);
+            }
+        }
+        if (p.fxType == FX_FEAR_MARK) {
+            var entity = Minecraft.getInstance().level.getEntity(p.seed & 0xFFFFFF);
+            if (entity != null && entity.isAlive()) {
+                live.lastHead = entity.getPosition(partial).add(0,entity.getBbHeight()+.43,0);
+            } else if (live.lastHead != null || elapsed>4) {
+                live.end = min(live.end,clock+4);
+            }
+            if (live.lastHead != null) origin = live.lastHead;
+        }
+        if (p.fxType == FX_CRIMSON_BRAND_SLASH && p.seed != 0) {
+            var target = Minecraft.getInstance().level.getEntity(p.seed & 0xFFFFFF);
+            if (target != null && target.isAlive())
+                origin = target.getBoundingBox().getCenter().subtract(target.position()).add(target.getPosition(partial));
+            else opacity = 0;
+        }
+        from = origin.subtract(camera);
         to = new Vec3(p.toX,p.toY,p.toZ).subtract(camera);
         axis = to.distanceToSqr(from) < 1e-6 ? Z : to.subtract(from).normalize();
-        right = perpendicular(axis);
+        right = (p.fxType == FX_EXCALIBUR_ARC || p.fxType >= FX_TRUE_UMBRAL_DISC)
+                ? com.chordmod.chord.core.ChordAimPolicy.resolve(com.chordmod.chord.core.ChordAimPolicy.FULL_3D,
+                        axis,p.fxType == FX_TRUE_EXCALIBUR_ARC ? p.seed&65535 : 0).right
+                : perpendicular(axis);
         up = axis.cross(right);
         base = blend == 1 ? p.primaryColor : mix(live.oldBase,p.primaryColor,blend);
         var domain = ChordDomain.byOrdinal(p.domainOrdinal);
@@ -296,8 +448,30 @@ public final class ChordFxRenderer {
         }
     }
 
+    private boolean overlayOnly() {
+        return p.fxType == FX_GRAVE_PACT_CLAW || (p.fxType == FX_CRIMSON_BRAND_SLASH && p.seed != 0);
+    }
+
     private Vec3 inkAnchor() {
         return switch (p.fxType) {
+            case FX_SANDMAW_CLAMP, FX_CRIMSON_TETHER_LINK -> from.lerp(to,.5);
+            case FX_DREAD_VISAGE -> maskCenter();
+            case FX_TRUE_EXCALIBUR_ARC, FX_TERRA_SLASH, FX_TERRA_SPIN, FX_HORSEMAN_SLASH -> from;
+            case FX_TERRA_CRESCENT, FX_HORSEMAN_PUMPKIN, FX_FESTIVE_STAR,
+                    FX_FESTIVE_BAUBLE, FX_MEOW_TRAIL, FX_TRUE_UMBRAL_DISC -> from.lerp(to,t);
+            case FX_BREAKER_CLEAVE_DROP, FX_EXCALIBUR_ARC, FX_TRUE_UMBRAL_RING -> from;
+            case FX_SANDMAW_ERUPT, FX_GLACIER_SURGE -> from.lerp(to,t);
+            case FX_QUICKSAND_VORTEX, FX_FEAR_MARK, FX_MAGMA_CRATER, FX_CRIMSON_TETHER_SLAM -> from;
+            case FX_THUNDERCLAP_PALM, FX_PALM_IMPACT -> to;
+            case FX_GRAVE_PACT_AURA -> (p.seed >>> 24)==2 ? from : null;
+            case FX_GRAVE_PACT_CLAW, FX_GRAVE_PACT_RISE,
+                    FX_ABYSSAL_TENDRIL_IDLE, FX_ABYSSAL_TENDRIL_SLAM -> from;
+            case FX_CRIMSON_RETURN_BAT -> flightPoint(t,true);
+            case FX_SEVERED_COURT_DOMAIN, FX_SEVERED_COURT_SLASH, FX_HOLLOW_SPINDLE_ORB,
+                    FX_CRIMSON_BRAND_BURST, FX_UMBRAL_QUARTET -> from;
+            case FX_HOLLOW_SPINDLE_BEAM, FX_CRIMSON_BRAND_SLASH -> from.lerp(to,t);
+            case FX_CRIMSON_LANCE -> from.lerp(to,t);
+            case FX_HOURGLASS_ECHO -> from;
             case FX_INK_SLASH -> from.lerp(to,t);
             case FX_MYRIAD_SWORDS, FX_HEAVENLY_LIGHTNING -> to;
             case FX_TAIJI_ARRAY, FX_SEAL_TALISMAN -> from;
@@ -329,7 +503,9 @@ public final class ChordFxRenderer {
                     case FX_SUPERNOVA -> fx.nova();
                     case FX_CRESCENT_BLADE -> fx.crescent();
                     case FX_CYCLONE_DISC -> fx.disc();
-                    case FX_CRIMSON_LANCE -> fx.lance();
+                    case FX_CRIMSON_LANCE -> fx.lance(ink);
+                    case FX_HOURGLASS_ECHO -> fx.hourglass(ink);
+                    case FX_SINGULARITY_WELL -> { if (!ink) fx.well(fx.overlay); }
                     case FX_CRIMSON_BLOSSOM -> fx.blossom();
                     case FX_JUDGMENT_SWORD -> fx.judgment();
                     case FX_AURORA_VORTEX -> fx.aurora();
@@ -338,11 +514,1153 @@ public final class ChordFxRenderer {
                     case FX_HOLY_PILLAR -> fx.pillar();
                     case FX_SKY_FRACTURE -> fx.fracture();
                     case FX_ETHEREAL_BLADES -> fx.ethereal();
+                    case FX_SEVERED_COURT_DOMAIN -> fx.court(ink);
+                    case FX_SEVERED_COURT_SLASH -> fx.snap(ink);
+                    case FX_HOLLOW_SPINDLE_ORB -> fx.spindle(ink);
+                    case FX_HOLLOW_SPINDLE_BEAM -> fx.cannon(ink);
+                    case FX_RIME_CLEAVE -> fx.rime();
+                    case FX_CRIMSON_BRAND_SLASH -> fx.brand(ink);
+                    case FX_CRIMSON_BRAND_BURST -> fx.lotus(ink);
+                    case FX_VERDANT_GALE -> fx.gale();
+                    case FX_STARLIGHT_FLURRY -> fx.flurry();
+                    case FX_CHROMA_SABER -> fx.saber();
+                    case FX_UMBRAL_QUARTET -> fx.quartet(ink);
+                    case FX_SPORE_LANTERN_IDLE, FX_SPORE_LANTERN_POP, FX_GRAVE_PACT_CLAW,
+                            FX_GRAVE_PACT_RISE, FX_GRAVE_PACT_AURA, FX_ABYSSAL_TENDRIL_IDLE,
+                            FX_ABYSSAL_TENDRIL_SLAM, FX_CRIMSON_RETURN_BAT, FX_BEE_SWARM_STING,
+                            FX_FURY_HIVE_BURST, FX_SUNDER_PLUME_DIVE, FX_SUNDER_PLUME_MARK -> fx.wild(ink);
+                    case FX_SANDMAW_CLAMP, FX_SANDMAW_ERUPT -> fx.sandmaw(ink);
+                    case FX_QUICKSAND_VORTEX -> fx.quicksand(ink);
+                    case FX_DREAD_VISAGE, FX_FEAR_MARK -> fx.dread(ink);
+                    case FX_CRIMSON_TETHER_LINK -> fx.tether(ink);
+                    case FX_CRIMSON_TETHER_SLAM, FX_PALM_IMPACT -> fx.impact(ink);
+                    case FX_THUNDERCLAP_PALM -> fx.thunderPalm(ink);
+                    case FX_GLACIER_SURGE -> fx.glacier(ink);
+                    case FX_MAGMA_CRATER -> fx.crater(ink);
+                    case FX_BREAKER_CLEAVE_DROP -> fx.drop(ink);
+                    case FX_BREAKER_CLEAVE_FISSURE -> fx.fissure();
+                    case FX_EXCALIBUR_ARC -> fx.holyArc(ink);
+                    case FX_EXCALIBUR_AEGIS -> fx.aegis();
+                    case FX_TRUE_UMBRAL_RING, FX_TRUE_UMBRAL_DISC -> fx.umbral(ink);
+                    case FX_TRUE_EXCALIBUR_ARC, FX_TERRA_SLASH, FX_TERRA_SPIN, FX_TERRA_BEAM_SWORD,
+                            FX_TERRA_CRESCENT, FX_HORSEMAN_SLASH, FX_HORSEMAN_PUMPKIN, FX_HORSEMAN_IGNITE,
+                            FX_FESTIVE_STAR, FX_FESTIVE_BAUBLE, FX_FESTIVE_SHATTER, FX_STAR_WRATH_METEOR,
+                            FX_STAR_WRATH_BURST, FX_MEOW_TRAIL, FX_MEOW_BOUNCE, FX_ZENITH_ORBIT -> fx.finale(ink);
                     default -> fx.draw();
                 }
             }
         } finally {
             Tesselator.getInstance().end();
+        }
+    }
+
+    // Court and Quartet carry physical radii. Divide stroke widths by s for those two.
+    private static final int OBSIDIAN = 0x0C0613, SCARLET = 0xFF233E, VIOLET = 0x9942FF;
+    private static final int[] THREADS = {0xA1EDFF, SCARLET, 0x39FF95, 0x24DCFF};
+    private static final int[] PRISM = {0xFF65AE,0x75FAFF,0xAC74FF,0xFFCE55,0x6EFFAE,0x648BFF,0xFF8660};
+
+    private static final int JADE = 0x52FFAC, HONEY = 0xFFD469;
+
+    private static boolean persistent(byte type) {
+        return type == FX_QUICKSAND_VORTEX || type == FX_FEAR_MARK
+                || type == FX_SPORE_LANTERN_IDLE || type == FX_ABYSSAL_TENDRIL_IDLE
+                || type == FX_GRAVE_PACT_AURA || type == FX_SUNDER_PLUME_MARK;
+    }
+
+    // Sandstorm effects share geometry between the ink silhouette and luminous details.
+    private void sandmaw(boolean ink) {
+        boolean erupt = p.fxType == FX_SANDMAW_ERUPT;
+        double close = smooth((t-.12)/.31), hit = smooth((t-.38)/.62);
+        Vec3 c = from.lerp(to,erupt ? smooth(t/.47) : .5);
+        Vec3 lateral = erupt ? radial(X,Z,phase,1) : axis;
+        Vec3 depth = lateral.cross(Y);
+        double spread = (erupt ? .85*s : from.distanceTo(to)*.5)*(1-close)+.26*s;
+        int n = compact ? 4 : 8;
+        for (int sign=-1; sign<=1; sign+=2) {
+            Vec3 outwards = lateral.scale(sign);
+            Vec3 prev = null;
+            for (int i=0; i<=n; i++) {
+                double u = 2.0*i/n-1;
+                Vec3 joint = c.add(outwards.scale(spread+.36*s*(1-u*u)))
+                        .add(depth.scale(u*s*1.24)).add(0,-s*(.2*u*u+(erupt?.48:0)),0);
+                if (prev != null) {
+                    tube(prev,joint,(ink?.27:.18)*s,(ink?.24:.14)*s,4,ink?OBSIDIAN:HONEY,ink?.78:.45);
+                    Vec3 root = prev.lerp(joint,.5);
+                    Vec3 tip = root.subtract(outwards.scale(s*(i%2==0?.66:.49)))
+                            .add(0,s*(erupt?.62:.19*sign),0);
+                    tube(root,tip,s*(ink?.22:.16),0,4,ink?OBSIDIAN:0xFFF4D5,.86);
+                }
+                prev = joint;
+            }
+        }
+        if (erupt) tube(from,c,.49*s,.34*s,8,ink?OBSIDIAN:0xED9928,ink?.7:.22);
+        if (hit>0) {
+            ring(erupt?from.add(0,.33,0):c,X,Z,(.4+2*hit)*s,compact?12:28,phase,ink?OBSIDIAN:HONEY,.8*(1-hit));
+            if (!ink) star(c,lateral,Y,1.6*s*(1-hit),0,WHITE);
+        }
+    }
+
+    private void quicksand(boolean ink) {
+        Vec3 c = from.add(0,.065,0);
+        int n = compact ? 12 : 28;
+        double spin = phase+elapsed*.075;
+        for (int j=0; j<3; j++) {
+            Vec3 last = c;
+            for (int i=1; i<=n; i++) {
+                double q = (double)i/n;
+                Vec3 next = c.add(radial(X,Z,spin+j*TAU/3+q*5,q*s)).add(0,.09*q,0);
+                ribbon(last,next,.025,.042,ink?OBSIDIAN:HONEY,ink?.53:.38,.24);
+                last = next;
+            }
+        }
+        // Short sails with open sectors. Cull an entire sail near the camera.
+        int sails = compact ? 5 : 9;
+        for (int j=0; j<sails; j++) {
+            double angle = j*TAU/sails-spin*.65;
+            double span = .42*TAU/sails;
+            Vec3 a = c.add(radial(X,Z,angle,s)), b = c.add(radial(X,Z,angle+span,s));
+            Vec3 d = c.add(radial(X,Z,angle+span*1.3,s*.94)).add(0,1.8+.45*sin(angle*3),0);
+            double gap = hypot(a.x,a.z)-max(a.distanceTo(b),hypot(d.x-a.x,d.z-a.z));
+            if (gap<1.3) continue;
+            tri(a,b,d,ink?0x39220F:0xF2C86B,ink?.13:.09);
+            ribbon(a,d,.036/s,0,ink?OBSIDIAN:HONEY,.48,0);
+        }
+    }
+
+    // Keep textured faces in the distance-sorted alpha pass. Flush only at format changes.
+    private void maskVertex(Vec3 v, int u, int y) {
+        out.vertex(matrix,(float)v.x,(float)v.y,(float)v.z).uv(u,y)
+                .color(255,255,255,(int)(255*min(1,opacity*globalOpacity))).endVertex();
+    }
+
+    private Vec3 maskCenter() {
+        return from.lerp(to,.42*smooth(t)).add(.028*s*sin(age*11),.09*s*sin(age*.73),.024*s*cos(age*9));
+    }
+
+    private void visage(boolean ink) {
+        Vec3 c = maskCenter();
+        var camera = Minecraft.getInstance().gameRenderer.getMainCamera();
+        Vec3 u = new Vec3(camera.getLeftVector()).scale(-1);
+        Vec3 v = new Vec3(camera.getUpVector());
+        double size = s*(.14+1.14*smooth(age/3)-.2*smooth((age-3)/3)+.035*sin(age*.8));
+        Vec3 behind = c.add(c.normalize().scale(.25*s));
+        int count = compact ? 14 : 28;
+        double r = size*(.86+.43*smooth(t*2));
+        for (int i=0;i<count;i++) {
+            double a = phase+age*.065+i*TAU/count;
+            Vec3 l = behind.add(radial(u,v,a,r));
+            Vec3 b = behind.add(radial(u,v,a+TAU/count,r));
+            Vec3 tip = behind.add(radial(u,v,a+PI/count,r*(i%2==0?1.26:1.13)))
+                    .add(c.normalize().scale(-.16*s));
+            tri(l,b,tip,ink?0x260B3D:VIOLET,ink?.82:.19);
+            if (!ink) line(l,tip,.011,VIOLET,.55);
+        }
+        if (!ink) return;
+        Tesselator.getInstance().end();
+        int old = RenderSystem.getShaderTexture(0);
+        try {
+            RenderSystem.setShader(GameRenderer::getPositionTexColorShader);
+            RenderSystem.setShaderTexture(0,ChordObjMeshRegistry.MASK);
+            out.begin(VertexFormat.Mode.TRIANGLES,DefaultVertexFormat.POSITION_TEX_COLOR);
+            Vec3 x = u.scale(size), y = v.scale(size);
+            Vec3 tl = c.subtract(x).add(y), tr = c.add(x).add(y);
+            Vec3 bl = c.subtract(x).subtract(y), br = c.add(x).subtract(y);
+            maskVertex(tl,0,0); maskVertex(bl,0,1); maskVertex(br,1,1);
+            maskVertex(tl,0,0); maskVertex(br,1,1); maskVertex(tr,1,0);
+            Tesselator.getInstance().end();
+        } finally {
+            RenderSystem.setShaderTexture(0,old);
+            RenderSystem.setShader(GameRenderer::getPositionColorShader);
+            out.begin(VertexFormat.Mode.TRIANGLES,DefaultVertexFormat.POSITION_COLOR);
+        }
+    }
+
+    private static final Vec3 KEY_LIGHT = new Vec3(-.56,.71,.43).normalize();
+
+    private static Vec3 basis(Vec3 v, Vec3 x, Vec3 y, Vec3 z) {
+        return x.scale(v.x).add(y.scale(v.y)).add(z.scale(v.z));
+    }
+
+    // Orthogonal basis with positive determinant. Inverse transpose for nonuniform scaling.
+    private void mesh(ChordObjMesh mesh, String group, Vec3 center, Vec3 x, Vec3 y, Vec3 z,
+                      int color, double alpha, boolean emissive) {
+        Vec3 nx = x.scale(1/x.lengthSqr()), ny = y.scale(1/y.lengthSqr()), nz = z.scale(1/z.lengthSqr());
+        for (var face : mesh.faces()) {
+            if (group != null && !group.equals(face.group())) continue;
+            Vec3 normal = basis(face.normal(),nx,ny,nz).normalize();
+            Vec3 a = center.add(basis(face.a(),x,y,z));
+            if (normal.dot(a)>=0) continue;
+            double k = .83+.25*normal.dot(KEY_LIGHT);
+            int shaded = emissive ? color : (min(255,(int)((color>>16&255)*k))<<16)
+                    | (min(255,(int)((color>>8&255)*k))<<8) | min(255,(int)((color&255)*k));
+            tri(a,center.add(basis(face.b(),x,y,z)),center.add(basis(face.c(),x,y,z)),shaded,alpha);
+        }
+    }
+
+    private void drop(boolean ink) {
+        double fall = min(1, age / 5.0), impact = max(0, age - 5.0);
+        opacity = smooth((p.durationTicks - age) / 9.0);
+        double unit = 1.72 * s;
+        // Horizontal forward axis for the vertical overhead cleave plane.
+        Vec3 flatFwd = new Vec3(axis.x, 0, axis.z);
+        Vec3 fwd = flatFwd.lengthSqr() > 1e-6 ? flatFwd.normalize() : X;
+        // Swing angle from overhead (-0.38 rad back) down into the ground (+1.74 rad forward).
+        double ease = fall * fall * (0.35 + 0.65 * fall);
+        double shake = impact > 0 ? 0.028 * sin(impact * 16.0) * max(0, 1.0 - impact / 4.5) : 0.0;
+        double theta = -0.38 + (1.74 + 0.38) * ease + shake;
+        // Pivot sits slightly behind and above the impact origin like an overhead heavy cleave.
+        Vec3 pivot = from.subtract(fwd.scale(0.55 * s)).add(0, 1.38 * s, 0);
+        Vec3 bladeDir = Y.scale(cos(theta)).add(fwd.scale(sin(theta)));       // local +Y (pommel -> tip)
+        Vec3 bladeEdge = fwd.scale(cos(theta)).subtract(Y.scale(sin(theta))); // local +X (wide cutting edge)
+        Vec3 bladeFace = bladeEdge.cross(bladeDir).normalize();               // local +Z (right-handed normal)
+        if (ink) {
+            var blade = ChordObjMeshRegistry.get().blade();
+            if (blade != null) {
+                mesh(blade, null, pivot, bladeEdge.scale(unit), bladeDir.scale(unit), bladeFace.scale(unit), base, .98, false);
+            } else {
+                Vec3 tip = pivot.add(bladeDir.scale(2.4 * unit));
+                Vec3 guard = pivot.add(bladeDir.scale(0.75 * unit));
+                tube(tip, guard, 0, .28 * unit, 4, base, .97);
+                tube(guard, pivot, .09 * unit, .06 * unit, 6, rim, .95);
+                tube(guard.subtract(bladeEdge.scale(.46 * unit)), guard.add(bladeEdge.scale(.46 * unit)), .08 * unit, .08 * unit, 4, base, .96);
+            }
+            double fade = smooth((10.5 - age) / 5.5);
+            slash(pivot, Y, fwd, 2.44 * unit, 1.08 * unit, -.38, theta + .38,
+                    1, fade, 0x759ACA, 0xD9F3FF, WHITE);
+            return;
+        }
+        // Luminous silver blade edges following the swung sword orientation.
+        Vec3 tip = pivot.add(bladeDir.scale(2.4 * unit));
+        for (int sign : new int[]{-1, 1}) {
+            Vec3 prev = tip;
+            for (double[] edge : BLADE_EDGE) {
+                Vec3 next = pivot.add(bladeDir.scale((2.4 - edge[1]) * unit)).add(bladeEdge.scale(sign * edge[0] * unit));
+                line(prev, next, .016, WHITE, .92);
+                line(prev, next, .052, mix(base, rim, .28), .24);
+                prev = next;
+            }
+        }
+        if (age >= 5) {
+            Vec3 center = from.add(0, .08, 0);
+            ring(center, X, Z, s * (.45 + 1.56 * smooth(impact / 6)), 32, phase, base, smooth(1 - impact / 8));
+            ring(center, X, Z, s * (.28 + 1.24 * smooth(impact / 5)), 24, phase, WHITE, smooth(1 - impact / 5));
+        }
+    }
+
+    private static final ResourceLocation WAVE = new ResourceLocation("chord", "textures/fx/slash_wave.png");
+    private static final ResourceLocation WAVE_RIM = new ResourceLocation("chord", "textures/fx/slash_wave_rim.png");
+
+    // Ink traversal queues strips in camera order. Reuse identical vertices for all three draws.
+    private record Stroke(Vec3 outer, Vec3 inner, float u, int body, int light, double alpha) {}
+    private Stroke[][] slashes;
+
+    private void slash(Vec3 center, Vec3 x, Vec3 y, double radius, double width, double start,
+                       double span, int count, double fade, int dark, int glow, int tip) {
+        if (span < .001 || fade <= 0) return;
+        // Umbral packets carry the two native palette colors in opposite slots.
+        boolean disc = p.fxType == FX_TRUE_UMBRAL_DISC;
+        boolean umbral = disc || p.fxType == FX_TRUE_UMBRAL_RING;
+        int shadow = disc ? rim : base;
+        int highlight = umbral ? mix(tip, disc ? base : rim, .5) : tip;
+        double spacing = TAU / count;
+        double overlap = span - spacing;
+        int n = (int)ceil(span * (compact ? 8 : 14));
+        slashes = new Stroke[count][n + 1];
+        for (int k = 0; k < count; k++) {
+            for (int i = 0; i <= n; i++) {
+                double u = (double)i / n;
+                double angle = span * u;
+                Vec3 dir = radial(x, y, start + k * spacing + angle, 1);
+                // Complementary angular weights at the two ends of each overlapping blade.
+                double edge = min(angle, span - angle);
+                double weight = overlap > 0 ? smooth(edge / overlap) : smooth(min(u, 1-u) * 14);
+                int body = mix(dark, shadow, .08 + .32 * u);
+                int light = mix(glow, highlight, smooth((u - .24) / .57));
+                if (!umbral && p.inheritedColor >= 0) {
+                    body = mix(body, rim, .22);
+                    light = mix(light, rim, .32 * (1-u));
+                }
+                slashes[k][i] = new Stroke(center.add(dir.scale(radius)), center.add(dir.scale(radius-width)),
+                        (float)u, body, light, weight * fade * opacity * globalOpacity);
+            }
+        }
+    }
+
+    private static void slashPasses(BufferBuilder buffer, java.util.List<ChordFxRenderer> ink) {
+        if (ink.stream().noneMatch(fx -> fx.slashes != null)) return;
+        int old = RenderSystem.getShaderTexture(0);
+        try {
+            RenderSystem.setShader(GameRenderer::getPositionTexColorShader);
+            RenderSystem.setShaderTexture(0, WAVE);
+            // Inherit standard alpha blending from ink, then use alpha-weighted additive light.
+            slashBatch(buffer, ink, true, .89);
+            RenderSystem.blendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+            slashBatch(buffer, ink, false, .27);
+            RenderSystem.setShaderTexture(0, WAVE_RIM);
+            slashBatch(buffer, ink, false, 1);
+        } finally {
+            RenderSystem.setShaderTexture(0, old);
+            RenderSystem.setShader(GameRenderer::getPositionColorShader);
+        }
+    }
+
+    private static void slashBatch(BufferBuilder buffer, java.util.List<ChordFxRenderer> ink,
+                                   boolean body, double gain) {
+        buffer.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_TEX_COLOR);
+        try {
+            for (var fx : ink) {
+                if (fx.slashes == null) continue;
+                for (var strip : fx.slashes) {
+                    for (int i = 1; i < strip.length; i++) {
+                        Stroke a = strip[i-1], b = strip[i];
+                        fx.strokeVertex(a, false, body, gain);
+                        fx.strokeVertex(a, true, body, gain);
+                        fx.strokeVertex(b, false, body, gain);
+                        fx.strokeVertex(b, false, body, gain);
+                        fx.strokeVertex(a, true, body, gain);
+                        fx.strokeVertex(b, true, body, gain);
+                    }
+                }
+            }
+        } finally {
+            Tesselator.getInstance().end();
+        }
+    }
+
+    private void strokeVertex(Stroke point, boolean inner, boolean body, double gain) {
+        Vec3 v = inner ? point.inner : point.outer;
+        int rgb = body ? point.body : point.light;
+        out.vertex(matrix, (float)v.x, (float)v.y, (float)v.z).uv(point.u, inner ? 1 : 0)
+                .color(rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255,
+                        (int)(255 * max(0, min(1, point.alpha * gain)))).endVertex();
+    }
+
+    private static final double[][] BLADE_EDGE = {{.151,.162},{.254,.338},{.299,.875},{.312,1.453},{.187,1.58}};
+
+    private void fissure() {
+        if (age<4) return;
+        opacity = smooth((p.durationTicks-age)/6);
+        double front = min(1,(age-4)/4);
+        Vec3 prev = from.add(0,.065,0);
+        int n = compact ? 12 : 24;
+        for (int i=1;i<=n;i++) {
+            double q = min(front,(double)i/n);
+            Vec3 next = from.lerp(to,q).add(0,.065,0).add(right.scale(.055*s*sin(31*PI*q)));
+            line(prev,next,.079,mix(base,rim,.3),.36);
+            line(prev,next,.027,base,.99);
+            double u = min(1,(age-4-4*q)/7);
+            if (u>=0 && u<1) {
+                Vec3 delta = right.scale(s*(i%2==0?1:-1)*(.14+.36*u));
+                Vec3 chip = next.add(delta).add(0,(2.2+sin(i*7))*u*(1-u),0);
+                ribbon(next,chip,.019,0,base,.72,0);
+                gem(chip,.062*(1-u),.18*(1-u),phase+i,base,rim);
+            }
+            if (q>=front) break;
+            prev = next;
+        }
+    }
+
+    private void holyArc(boolean ink) {
+        opacity = smooth((1 - t) * 1.65);
+        double sweep = min(1, age / 3.8);
+        double span = PI * sweep;
+        double outer = s * (1.0 + 0.08 * t);
+        Vec3 left = right.scale(-1);
+        if (ink) {
+            slash(from, axis, left, outer, s * .53, -PI / 2, span,
+                    1, 1, 0xEB922C, HONEY, 0xFFFBE8);
+            return;
+        }
+        for (int i = 0; i < (compact ? 9 : 19); i++) {
+            double angle = i * 2.4 % PI;
+            if (angle > span) continue;
+            Vec3 point = from.add(radial(axis, left, angle - PI / 2, s * (.78 + .20 * sin(phase + i))))
+                    .add(0, .55 * sin(phase + i * 4) - .78 * t * t, 0);
+            gem(point, .046, .11, age + i, base, rim);
+            if (i % 3 == 0) star(point, right, Y, .17, phase + i, rim);
+        }
+    }
+
+    private void aegis() {
+        double breath = sin(t*PI);
+        opacity = smooth(1-t)*(.56+.24*cos(age*1.32));
+        double radius = s*(.84+.16*breath);
+        for (int i=0;i<2;i++) {
+            Vec3 center = from.add(0,.66+i*.36+.07*breath,0);
+            ring(center,X,Z,radius,32,phase,base,.65);
+            for (int k=0;k<6;k++) {
+                double angle = phase+k*PI/3+age*.06;
+                Vec3 jewel = center.add(radial(X,Z,angle,radius));
+                gem(jewel,.048,.115,angle,rim,base);
+                if (i==0) line(jewel,jewel.add(0,.36,0),.01/s,base,.35);
+            }
+        }
+    }
+
+    private void umbral(boolean ink) {
+        boolean disc = p.fxType==FX_TRUE_UMBRAL_DISC;
+        Vec3 c = disc ? from.lerp(to,t) : from;
+        double spin = disc ? phase+age*.50 : TAU*min(1,age/5);
+        if (disc && age>=p.durationTicks) {
+            double q = (age-p.durationTicks)/4;
+            opacity = 1-q;
+            if (!ink) for (int i=0;i<14;i++) {
+                Vec3 shard = c.add(radial(axis,right,i*TAU/14,s*(.55+.54*q))).add(up.scale(.54*q*sin(i*5)));
+                gem(shard,.085,.19,spin+i,i%2==0?base:VIOLET,WHITE);
+            }
+            return;
+        }
+        if (!disc) {
+            opacity = smooth((1 - t) * 1.9);
+            if (ink) {
+                double span = 1.3 * PI * min(1, age / 4.2);
+                slash(c, axis, right.scale(-1), s * (1 + .06 * t), s * .56, -PI / 2 + age * .22, span,
+                        2, 1, 0x4C138F, 0xB553FF, JADE);
+            }
+            return;
+        }
+        if (ink) {
+            slash(c,axis,right,1.06*s,.55*s,spin,.97*PI,2,
+                    smooth((p.durationTicks-age)/1.5),0x34115A,0xAC4EFF,JADE);
+            Vec3 last = c.add(axis.scale(.64*s));
+            for (int i=1;i<=72;i++) {
+                Vec3 next = c.add(radial(axis,right,i*TAU/72,.64*s));
+                tri(c,last,next,0x210E39,.98);
+                last = next;
+            }
+        } else {
+            ring(c,axis,right,.57*s,72,0,VIOLET,.48);
+            for (int i=0;i<2;i++) {
+                arcLine(c,axis,right,1.04*s,spin+i*PI,.97*PI,.026,i==0?JADE:VIOLET,.96);
+            }
+        }
+    }
+
+    private void dread(boolean ink) {
+        if (p.fxType == FX_DREAD_VISAGE && ChordObjMeshRegistry.get().mask()) {
+            visage(ink);
+            return;
+        }
+        boolean mark = p.fxType == FX_FEAR_MARK;
+        double spin = elapsed*.18+phase;
+        Vec3 c = mark ? from.add(.034*sin(spin*6),.05*cos(spin*4),0) : from.lerp(to,.46*smooth(t));
+        Vec3 face = new Vec3(c.x,0,c.z).normalize();
+        if (face.lengthSqr()<.5) face = Z;
+        Vec3 side = face.cross(Y);
+        int purple = ink ? OBSIDIAN : VIOLET;
+        int n = compact ? 12 : 24;
+        if (mark && (p.seed>>>24)!=0) {
+            ring(c,X,Z,.82,n,spin,purple,.79);
+            ring(c.add(0,.13,0),X,Z,.66,n,-spin,purple,.54);
+            return;
+        }
+        double size = mark ? .27 : s;
+        if (!mark) {
+            tube(c.add(0,.65*s,0),c.add(0,-.88*s,0),.97*s,.24*s,8,purple,ink?.85:.09);
+            if (ink) {
+                for (int i=0; i<n/3; i++) {
+                    double angle = spin+i*TAU/(n/3);
+                    Vec3 mist = c.add(radial(X,Z,angle,s)).add(0,.38*s*sin(angle*3),0);
+                    tube(mist,mist.add(0,-1.18*s,0),.49*s,0,5,OBSIDIAN,.19);
+                }
+            }
+            Vec3 wave = from.lerp(to,smooth(t/.8));
+            for (int i=0; i<n; i++) {
+                Vec3 a = wave.add(radial(X,Z,spin+i*TAU/n,(.5+2*t)*s));
+                Vec3 b = wave.add(radial(X,Z,spin+(i+1)*TAU/n,(.5+2*t)*s));
+                Vec3 tip = a.lerp(b,.5).add(0,-s*(i%2==0?.49:.23),0);
+                tri(a,b,tip,purple,ink?.48:.31);
+                line(a,tip,.026,purple,.8);
+            }
+        }
+        for (int sign=-1; sign<=1; sign+=2) {
+            Vec3 h = side.scale(sign*size);
+            Vec3 a = c.add(h.scale(.54)).add(0,.3*size,0);
+            Vec3 b = c.add(h.scale(1.12)).add(0,.83*size,0);
+            Vec3 tip = c.add(h.scale(.9)).add(0,1.51*size,0);
+            tube(a,b,.31*size,.16*size,4,purple,.82);
+            tube(b,tip,.16*size,0,4,purple,.82);
+            Vec3 eye = c.subtract(face.scale(.78*size));
+            ribbon(eye.add(h.scale(.11)),eye.add(h.scale(.74)).add(0,.24*size,0),
+                    .12*size/s,0,ink?OBSIDIAN:SCARLET,1,.91);
+            if (mark) line(a,c.add(0,-size,0),ink?.052:.026,purple,.94);
+        }
+    }
+
+    private void tether(boolean ink) {
+        int color = ink ? OBSIDIAN : 0xCC1033;
+        double length = from.distanceTo(to);
+        int n = min(compact?10:24,max(2,(int)ceil(length/(.32*s))));
+        double step = length/n;
+        for (int i=0; i<n; i++) {
+            Vec3 c = from.lerp(to,(i+.5)/n);
+            Vec3 u = radial(right,up,i*PI/2+phase+t*.5,.112*s);
+            Vec3 v = axis.scale(step*.64);
+            for (int k=-1; k<=1; k+=2) {
+                Vec3 corner = c.add(u.scale(k));
+                line(c.subtract(v),corner,ink?.056:.032,color,.92);
+                line(corner,c.add(v),ink?.056:.032,color,.92);
+                if (!ink) line(corner,corner.lerp(c.add(v),.55),.014,0xFFB7AC,.88);
+                if (i%3==0) tube(corner,corner.add(u.scale(k*1.7)).add(v),.066*s,0,4,color,.87);
+            }
+        }
+    }
+
+    private void impact(boolean ink) {
+        boolean palm = p.fxType == FX_PALM_IMPACT;
+        int color = ink ? OBSIDIAN : palm ? HONEY : SCARLET;
+        Vec3 c = to;
+        double r = (.25+2.2*sqrt(t))*s;
+        ring(c,X,Z,r,compact?12:28,phase,color,.85*(1-t));
+        int n = compact ? 8 : 16;
+        Vec3 normal = c.lengthSqr()<.001 ? Z : c.normalize();
+        Vec3 u = perpendicular(normal), v = normal.cross(u);
+        for (int i=0; i<n; i++) {
+            double angle = phase+i*TAU/n;
+            Vec3 ray = radial(u,v,angle,r*(i%2==0?1:.61));
+            Vec3 end = c.add(ray).add(normal.scale(.43*s*sin(3*angle)));
+            if (palm) {
+                ribbon(c,end,ink?.22:.17,0,color,.96,.64);
+                if (!ink) ribbon(c,c.add(ray.scale(.89)),.11,0,WHITE,1,.84);
+                line(end,end.add(radial(u,v,angle+.9,.24*s)),.034,color,.8);
+            } else {
+                Vec3 edge = end.add(radial(u,v,angle+t*8,.27*s));
+                line(end,edge,ink?.078:.045,color,.9);
+                line(edge,edge.add(normal.scale(.18*s)),ink?.078:.045,color,.9);
+            }
+        }
+        if (!ink) star(c,u,v,s*(1-t),phase,WHITE);
+    }
+
+    private void thunderPalm(boolean ink) {
+        // Tagged seed distinguishes cast metadata from legacy random seeds.
+        boolean tagged = (p.seed & ~3) == 0x50414C00;
+        boolean heavy = tagged && (p.seed & 1)!=0;
+        double strike = smooth(t/.39);
+        Vec3 c = heavy ? from.lerp(to,.45+.55*strike).add(right.scale((1-strike)*s*.5)) : to;
+        double k = .5*s*(heavy?1.24:.87)*(.58+.42*strike);
+        int color = ink ? OBSIDIAN : WHITE;
+        double w = ink ? 1.14 : 1;
+        tube(c.add(0,-.56*k,0),c.add(0,.23*k,0),.29*k*w,.44*k*w,8,color,ink?.82:.73);
+        for (int i=0; i<5; i++) {
+            boolean thumb = i==0;
+            double x = thumb ? -.34 : (i-2.5)*.21;
+            Vec3 root = c.add(right.scale(x*k)).add(0,(thumb?-.23:.16)*k,0);
+            Vec3 tip = c.add(right.scale(x*k*(thumb?2.12:1.24)))
+                    .add(0,k*(thumb?.24:1.09-.12*abs(i-2)),0);
+            tube(root,tip,.12*k*w,.074*k*w,5,color,.91);
+        }
+    }
+
+    private void glacier(boolean ink) {
+        int packed = p.seed & 0xFF;
+        int count = packed >= 2 && packed <= 16 ? packed : max(2, p.durationTicks/2);
+        int samples = min(count,compact?4:12);
+        double expandEnd = count * 2.0;
+        double melt = age > expandEnd + 8.0 ? smooth((age - expandEnd - 8.0) / 10.0) : 0.0;
+        for (int i=0; i<samples; i++) {
+            int index = i*(count-1)/(samples-1);
+            double local = age-index*2;
+            if (local<=0) break;
+            double q = index/(count-1.0);
+            Vec3 foot = from.lerp(to,(index+1.0)/count);
+            double h = (.8+3*q)*smooth(local/1.35)*(1.0 - .22*melt);
+            for (int j=-1; j<=1; j++) {
+                if (compact && j!=0 && i<samples-1) continue;
+                Vec3 root = foot.add(right.scale(j*.45*s));
+                Vec3 tip = root.add(right.scale(j*.31*s)).add(axis.scale(.18*h))
+                        .add(0,h*(j==0?1:.61),0);
+                tube(root,tip,(ink?.59:.51)*s,0,5,ink?OBSIDIAN:0x52CAFF,ink?.52:.41);
+                if (!ink) line(root.add(right.scale(.38*s)),tip,.032,WHITE,.92);
+            }
+            if (!ink && i==samples-1 && local>2)
+                iceBurst(foot.add(0,1.8,0),min(1,(local-2)/18),1.8);
+        }
+    }
+
+    private void crater(boolean ink) {
+        double cone = s * .5;
+        double charge = smooth(age/4);
+        Vec3 c = age<4 ? from.add(.035*sin(age*9),0,.035*cos(age*11)) : from;
+        Vec3 mouth = c.add(0,.32*charge,0);
+        int n = compact ? 8 : 16;
+        var crater = ChordObjMeshRegistry.get().crater();
+        if (crater == null) {
+            if (ink) tube(c,mouth,cone,.38*cone,n,OBSIDIAN,.94);
+        } else {
+            var dye = ChordDomain.byOrdinal(p.inheritedDomainOrdinal);
+            int hot = dye == null || p.inheritedDomainOrdinal == p.domainOrdinal
+                    ? 0xFF5A08 : mix(0xFF5A08,dye.primaryColor(),.23);
+            mesh(crater,ink?"rock":"lava",c,X.scale(cone),Y.scale(max(.005,.5*charge)),Z.scale(cone),
+                    ink?0x342E40:hot,ink?.97:charge*(.79+.19*sin(age*1.6)),!ink);
+        }
+        for (int i=0; i<n; i++) {
+            double angle = phase+i*TAU/n;
+            Vec3 a = mouth.add(radial(X,Z,angle,.4*cone));
+            Vec3 b = c.add(radial(X,Z,angle+.12,.73*cone)).add(0,.18*charge,0);
+            Vec3 d = c.add(radial(X,Z,angle-.06,cone));
+            int lava = ink ? OBSIDIAN : 0xFF650C;
+            if (crater == null) {
+                line(a,b,.024/s,lava,.98);
+                line(b,d,.016/s,lava,.89);
+            }
+            if (age<=4) continue;
+            double q = ((age-4)*.085+i*.381966)%1;
+            q *= smooth((age-4)/3);
+            Vec3 spark = a.add(radial(X,Z,angle,q*cone*1.4)).add(0,6.5*q*(1-q),0);
+            ribbon(spark,spark.add(0,.21,0),.044/s,0,ink?OBSIDIAN:HONEY,.98,.3);
+        }
+        if (age<=4) return;
+        double h = (2.3+.2*sin(age*1.7))*smooth((age-4)/2);
+        Vec3 top = mouth.add(0,h,0);
+        tube(mouth,top,cone*(ink?.42:.35),cone*.16,n,ink?OBSIDIAN:0xFF4805,.73);
+        if (!ink) tube(mouth,top,cone*.24,0,5,0xFFE484,.87);
+    }
+
+    private void wild(boolean ink) {
+        Vec3 face = perpendicular(from.normalize()), vertical = face.cross(from.normalize());
+        double spin = elapsed*.12+(p.seed&255)*2.4, pulse = sin(spin*1.5);
+        int n = compact ? 10 : 22;
+        switch (p.fxType) {
+            case FX_SPORE_LANTERN_IDLE, FX_SPORE_LANTERN_POP -> {
+                boolean pop = p.fxType == FX_SPORE_LANTERN_POP;
+                double q = pop ? min(1,t*2) : 0;
+                Vec3 c = from.lerp(to,q*q).add(0,pop ? .35*sin(PI*q) : .09*pulse,0);
+            if (pop && t>=.5) {
+                double u = 2*t-1;
+                opacity *= 1-smooth(u);
+                int count = 5+Math.floorMod(p.seed,3);
+                for (int i=0;i<count;i++) {
+                    double a = phase+i*2.4, h = .76*sin(17*a+1);
+                    Vec3 d = radial(X,Z,a,sqrt(1-h*h)).add(0,h,0);
+                    Vec3 mote = to.add(d.scale(s*(1-exp(-4*u))*(.76+.27*cos(i*13))))
+                            .add(0,s*.42*u,0);
+                    double r = (.05+.009*cos(a))*s;
+                    gem(mote,r,1.12*r,spin+i,JADE,HONEY);
+                    star(mote,face,vertical,r*1.65,spin+i,0xAEFF88);
+                    glow(mote,r*2.7,JADE,.29);
+                }
+                } else {
+                if (pop) ribbon(c,from.lerp(to,max(0,q*q-.45)),.055,0,JADE,1-t,.02);
+                double r = (.12+.016*pulse)*s;
+                    gem(c,r,r*1.12,spin,JADE,HONEY);
+                    star(c,face,vertical,r*1.24,spin,HONEY);
+                    ring(c,X,Z.add(0,.38,0),r*1.65,n,spin,JADE,.52);
+                    if (!compact) ring(c,face,vertical,r*.8,n,spin,HONEY,.35);
+                }
+            }
+            case FX_GRAVE_PACT_CLAW -> {
+                opacity = smooth((1-t)*2);
+                for (int i=-1;i<=1;i++) {
+                    Vec3 c = from.add(face.scale(i*.22*s));
+                    Vec3 d = vertical.scale(.57*s).add(face.scale(.32*s));
+                    ribbon(c.add(d),c.subtract(d.scale(2*smooth(t*4)-1)),ink?.078:.024,0,
+                            ink?OBSIDIAN:JADE,.97,.65);
+                }
+            }
+            case FX_GRAVE_PACT_RISE -> {
+                opacity *= 1-t;
+                Vec3 c = from.add(0,.06,0);
+                int rays = 5+2*max(0,min(2,p.seed));
+                for (int i=0;i<rays;i++) {
+                    Vec3 d = radial(X,Z,TAU*i/rays,s*(.16+.38*t));
+                    ribbon(c.add(d),c.add(d.scale(1.38)).add(0,s*(i%2==0?3:1.8)*smooth(t*4),0),
+                            ink?.14:.045,0,ink?OBSIDIAN:JADE,.92,.1);
+                }
+                if (!ink) {
+                    sparks(c,t,JADE,p.seed==2?HONEY:VIOLET);
+                    ring(c,X,Z,s*1.45*sqrt(t),n,spin,JADE,.9);
+                }
+            }
+            case FX_GRAVE_PACT_AURA -> {
+                int tier = p.seed >>> 24;
+                int hue = tier==0 ? JADE : tier==1 ? 0xB16CFF : HONEY;
+                Vec3 c = from.add(0,.07,0);
+                if (ink && tier!=2) return;
+                for (int k=0;k<=(tier>0?1:0);k++) {
+                    double r = (.57+.15*k)*s, a = k==0 ? spin : -spin;
+                    Vec3 o = c.add(0,k*.1,0);
+                    if (!ink) ring(o,X,Z,r,n,a,hue,.72);
+                    if (tier==2) for (int i=0;i<8;i++) {
+                        double b = a+i*PI/4;
+                        Vec3 l=o.add(radial(X,Z,b,r)), h=o.add(radial(X,Z,b+PI/4,r));
+                        Vec3 peak=o.add(radial(X,Z,b+PI/8,r)).add(0,(i%2==0?.26:.14)*s,0);
+                        if (ink) tri(l,h,peak,OBSIDIAN,.89);
+                        else { line(l,peak,.012,hue,.85); line(peak,h,.012,hue,.85); }
+                    }
+                }
+                if (tier==1) for (int i=0;i<4;i++)
+                    gem(c.add(radial(X,Z,spin+i*PI/2,.68*s)).add(0,.46+.15*sin(spin*2+i),0),
+                            .075,.17,spin,hue,WHITE);
+            }
+            case FX_ABYSSAL_TENDRIL_IDLE, FX_ABYSSAL_TENDRIL_SLAM -> tendril(ink,spin);
+            case FX_CRIMSON_RETURN_BAT, FX_SUNDER_PLUME_DIVE -> flight(ink);
+            case FX_BEE_SWARM_STING -> {
+                opacity *= 1-t;
+                boolean rage = p.seed>>>16 != 0;
+                star(from,face,vertical,s*.48,spin,rage?SCARLET:HONEY);
+                star(from,face,vertical,s*.31,spin+PI/4,rage?0xFF813C:JADE);
+                ribbon(from,to,.04,0,rage?SCARLET:JADE,1,.1);
+            }
+            case FX_FURY_HIVE_BURST -> {
+                opacity *= 1-t;
+                double r = s*(.08+.28*sqrt(t));
+                ring(from,face,vertical,r,6,0,HONEY,1);
+                for (int i=0;i<6;i++)
+                    ring(from.add(radial(face,vertical,(i+.5)*PI/3,1.74*r)),face,vertical,r,6,0,
+                            i%2==0?SCARLET:HONEY,.82);
+            }
+            case FX_SUNDER_PLUME_MARK -> {
+                double r = .34*s;
+                for (int i=0;i<6;i++) {
+                    double a = spin+i*PI/3;
+                    Vec3 l=radial(face,vertical,a,r), h=radial(face,vertical,a+.83,r);
+                    line(from.add(l),from.add(h),.018,HONEY,.96);
+                    ribbon(from.add(l),from.add(l.scale(.64)),.02,0,HONEY,.9,.2);
+                }
+                for (int i=0;i<4;i++) {
+                    Vec3 d=radial(face,vertical,i*PI/2,r);
+                    line(from.add(d.scale(.58)),from.add(d.scale(1.45)),.012,HONEY,.92);
+                }
+                ring(from,face,vertical.scale(.44),r*.69,4,0,HONEY,1);
+                star(from,face,vertical,r*.37,0,WHITE);
+            }
+        }
+    }
+
+    private void tendril(boolean ink, double spin) {
+        boolean slam = p.fxType == FX_ABYSSAL_TENDRIL_SLAM;
+        Vec3 flatAxis = new Vec3(axis.x, 0, axis.z);
+        Vec3 fwd = flatAxis.lengthSqr() > 1e-6 ? flatAxis.normalize() : axis;
+        double wind = slam ? smooth(t / .28) : 0;
+        double strike = slam ? min(1, max(0, (t - .28) / .22)) : 0;
+        double bounce = slam && t >= .5 && t < .64 ? sin(PI * (t - .5) / .14) : 0;
+        Vec3 last = from;
+        int segments = compact ? 7 : 14;
+        for (int i=1;i<=segments;i++) {
+            double u = (double)i/segments;
+            Vec3 tip;
+            if (!slam) {
+                tip = from.add(radial(X,Z,spin+u*4,.32*u)).add(0,u*1.56,0);
+            } else {
+                double height = 1.56 + 2.35 * wind;
+                // Anticipation: arch strongly backward away from target into a deep '(' whip curl.
+                double backPull = wind * (1.85 * sin(PI * u) + 1.65 * u * u);
+                double arcY = height * sin(PI * .58 * u) - wind * .38 * u * u * u;
+                Vec3 cocked = from.add(fwd.scale(-backPull))
+                        .add(radial(X,Z,spin+u*4,.32*u*(1-.55*wind)))
+                        .add(0,arcY,0);
+                // Whip follow-through: base pulls forward first, tip snaps down slightly later.
+                double segRaw = min(1, max(0, (strike - .22 * u) / (1 - .22 * u)));
+                double qSeg = pow(segRaw, 2.3);
+                Vec3 flatPose = from.lerp(to,u).add(0,.09 + bounce * .18 * u,0);
+                double arcBoost = sin(PI * u) * qSeg * (1 - qSeg);
+                tip = cocked.lerp(flatPose, qSeg)
+                        .add(fwd.scale(arcBoost * 1.15))
+                        .add(0, arcBoost * 4.4, 0);
+            }
+            double w = (.032+.105*(1-u))*(ink?1:.42);
+            ribbon(last,tip,w,w*.87,ink?OBSIDIAN:VIOLET,.88,.72);
+            if (!ink) line(last,tip,.013,JADE,.91);
+            last=tip;
+        }
+        if (ink || !slam || strike<1) return;
+        double impact = min(1, max(0, (t - .5) / .5));
+        opacity *= 1 - impact;
+        Vec3 a=from.add(0,.08,0), b=to.add(0,.08,0), d=right.scale(.8);
+        tri(a.add(d),a.subtract(d),b.add(d),JADE,.14);
+        tri(b.subtract(d),a.subtract(d),b.add(d),VIOLET,.23);
+        for (int k=-1;k<=1;k+=2) {
+            Vec3 e=d.scale(k);
+            line(a.add(e),b.add(e),.038,JADE,.95);
+            for (int i=1;i<=6;i++) {
+                Vec3 c=a.lerp(b,i/6.).add(e);
+                ribbon(c,c.add(e.scale(t)).add(0,(.4+.42*(i%2))*sin(PI*impact),0),.08,0,JADE,.8,.1);
+            }
+        }
+        line(a.add(d),a.subtract(d),.028,VIOLET,1);
+        line(b.add(d),b.subtract(d),.028,JADE,1);
+    }
+
+    private Vec3 flightPoint(double u, boolean bat) {
+        if (!bat) {
+            double pull = max(0,(u-.65)/.35);
+            return from.lerp(to,min(u/.65,1)).add(right.scale(sin(phase)*sin(PI*min(1,u/.65))))
+                    .add(axis.scale(2*pull)).add(0,4*pull*pull,0);
+        }
+        int index = p.seed >>> 24;
+        double bend = (index%2==0?1:-1)*(1.2+.42*index);
+        return (u<.5 ? from.lerp(to,2*u) : to.lerp(home,2*u-1))
+                .add(right.scale(bend*sin(TAU*u))).add(0,(.4+.32*index)*abs(sin(TAU*u)),0);
+    }
+
+
+    private void flight(boolean ink) {
+        boolean bat = p.fxType==FX_CRIMSON_RETURN_BAT;
+        boolean returning = bat && t>=.5;
+        Vec3 c=flightPoint(t,bat);
+        Vec3 dir=flightPoint(t+.003,bat).subtract(c).normalize();
+        Vec3 side=perpendicular(dir), lift=side.cross(dir);
+        double size = (bat?.31:.75)*s;
+        double flap = bat ? .91*sin(age*2.22) : .26*cos(t*TAU+phase);
+        double fade = smooth((1-t)*6);
+        if (!ink) {
+            int steps=compact?5:12;
+            Vec3 last=c;
+            for (int i=1;i<=steps;i++) {
+                double q=(double)i/steps;
+                Vec3 v=flightPoint(max(0,t-.26*q),bat);
+                ribbon(last,v,.045*(1-q),.032*(1-q),bat?SCARLET:HONEY,fade*(1-q),fade*(1-q));
+                if (returning || !bat) line(last,v,.008,returning?0xFF9098:WHITE,fade*(1-q));
+                last=v;
+            }
+            double hit=abs(t-(bat?.5:.65));
+            if (hit<.1) star(to,right,up,(1-10*hit)*size,phase,bat?SCARLET:HONEY);
+        }
+        if (returning) return;
+        Vec3 head=c.add(dir.scale(.42*size)), tail=c.subtract(dir.scale(.62*size));
+        for (int k=-1;k<=1;k+=2) {
+            Vec3 span=side.scale(k*size);
+            Vec3 elbow=c.add(span.scale(.52)).add(lift.scale(size*flap)).add(dir.scale(.22*size));
+            Vec3 root=c.add(span.scale(.18));
+            int hue=ink?OBSIDIAN:bat?SCARLET:WHITE;
+            if (ink || !bat) {
+                tri(head,root,tail,hue,.94);
+                tri(tail,elbow,head,hue,.84);
+            }
+            for (int i=0;i<4;i++) {
+                Vec3 tip=c.add(span.scale(1.24-.19*i)).add(lift.scale(size*flap*1.34))
+                        .subtract(dir.scale(size*(.13+.24*i)));
+                if (ink || !bat) tri(elbow,tip,tail,hue,.78-.12*i);
+                if (!ink) ribbon(elbow,tip,.017,0,bat?SCARLET:HONEY,.98,.3);
+            }
+            if (!ink) star(head.add(span.scale(.11)),side,lift,.054*s,0,bat?SCARLET:HONEY);
+        }
+    }
+
+    private void court(boolean ink) {
+        opacity = smooth(age/5)*smooth((p.durationTicks-age)/8);
+        Vec3 floor = from.add(0,.065,0);
+        int n = compact ? 36 : 84;
+        for (int k=0;k<2;k++) {
+            double r = s-k*.36;
+            Vec3 a = floor.add(X.scale(r));
+            for (int i=1;i<=n;i++) {
+                Vec3 b = floor.add(radial(X,Z,TAU*i/n,r));
+                line(a,b,(ink?.085:.019)/s,ink?OBSIDIAN:SCARLET,ink?.92:.68);
+                a = b;
+            }
+        }
+        for (int i=0;i<12;i++) {
+            double angle = i*PI/6;
+            Vec3 a = floor.add(radial(X,Z,angle,s));
+            Vec3 b = floor.add(radial(X,Z,angle+PI/6,s));
+            double lift = .26+.08*sin(age*.12+i);
+            Vec3 foot = a.add(0,lift,0), tip = foot.add(0,2.9,0);
+            if (ink) {
+                tube(foot,foot.add(0,2.18,0),.115,.24,4,OBSIDIAN,.92);
+                tube(tip.add(0,-.58,0),tip,.23,0,4,0x260F20,.96);
+            } else {
+                Vec3 inset = radial(X,Z,angle,-.19);
+                line(foot.add(inset),tip.add(inset).add(0,-.74,0),.014/s,SCARLET,.75);
+                line(a.add(0,1.24,0),b.add(0,1.24,0),.013/s,SCARLET,.52+.2*sin(age*.22+i));
+                if (!compact) {
+                    line(a,a.add(inset.scale(4)),.026/s,0xFF7780,.76);
+                    star(tip.add(0,-.65,0),inset.normalize(),Y,.27,0,SCARLET);
+                }
+            }
+        }
+    }
+
+    private void snap(boolean ink) {
+        if (to.distanceToSqr(from) > .25) {
+            if (ink) return;
+            double sweep = smooth(age/7.5);
+            Vec3 center = from.lerp(to,sweep);
+            double tilt = ((p.seed >>> 1)&7)*.34 - 1.05;
+            Vec3 u = radial(right,up,tilt,1);
+            opacity = smooth((1-t)*2.6);
+            arcLine(center,axis,u,1.28*s,-.98,1.96,.042,WHITE,1);
+            arcLine(center,axis,u,1.42*s,-1.08,2.16,.018,0xE8F6FF,.85);
+            if (!compact) {
+                Vec3 tail = from.lerp(to,max(0,sweep-.28));
+                ribbon(tail,center,.024,0,WHITE,.42,.08);
+                line(center.add(u.scale(-1.2*s)),center.add(u.scale(1.2*s)),.012,0xF2FAFF,.9);
+            }
+            return;
+        }
+        boolean deep = (p.seed & 1) != 0;
+        if (ink && !deep) return;
+        int col = ink ? OBSIDIAN : deep ? SCARLET : 0xDCEFFF;
+        Vec3 side = from.cross(Y).normalize();
+        if (side.lengthSqr()==0) side = X;
+        Vec3 ortho = side.cross(Y).normalize();
+        double grow = smooth(age/2.2);
+        double pinch = max(.15, 1 - t*.72);
+        opacity = smooth((1-t)*2.3);
+        int count = compact ? 2 : 3;
+        for (int i=0;i<count;i++) {
+            double h = ((p.seed * 31 + i * 97) & 255) / 255.0;
+            double yaw = h * TAU + i * 1.18;
+            double pitch = (((p.seed >>> 4) + i * 53) & 63) / 63.0 * 1.5 - .75;
+            Vec3 flat = radial(side, ortho, yaw, 1);
+            Vec3 dir = radial(flat, Y, pitch, 1).normalize();
+            Vec3 offset = radial(side, Y, yaw + 1.1, (.16 + .22 * (i % 2)) * s);
+            Vec3 c = from.add(offset);
+            double halfLen = (.95 + .45 * (i % 2)) * s * (.35 + .65 * grow);
+            double halfW = (ink ? .048 : deep ? .032 : .024) * s * pinch;
+            for (int sign=-1;sign<=1;sign+=2) {
+                Vec3 tip = c.add(dir.scale(sign * halfLen));
+                ribbon(c, tip, halfW, 0, ink ? OBSIDIAN : col, .9, .08);
+                if (!ink) ribbon(c, tip, halfW * .58, 0, WHITE, 1, .16);
+            }
+        }
+        if (!ink && !compact) sparks(from, t, WHITE, 0xE6F4FF);
+    }
+
+    // Camera-facing hemisphere. The back half is hidden and would double the additive light.
+    private void sphere(Vec3 c,double r,int core,int middle,int edge,double alpha) {
+        if (r<=0) return;
+        Vec3 n = c.normalize(), x = perpendicular(n), y = n.cross(x);
+        int slices = compact?20:40, bands = compact?6:10;
+        Vec3[] row = new Vec3[slices+1];
+        java.util.Arrays.fill(row,c.subtract(n.scale(r)));
+        int lastColor = core;
+        for (int j=1;j<=bands;j++) {
+            double u = (double)j/bands, angle = PI*.5*u;
+            int hue = u<.60 ? mix(core,middle,smooth((u-.28)/.32)) : mix(middle,edge,smooth((u-.60)/.32));
+            Vec3 center = c.subtract(n.scale(r*cos(angle)));
+            Vec3 prev = null, old = null;
+            for (int i=0;i<=slices;i++) {
+                Vec3 v = center.add(radial(x,y,i*TAU/slices,r*sin(angle)));
+                if (i>0) {
+                    vertex(old,lastColor,alpha); vertex(prev,hue,alpha); vertex(v,hue,alpha);
+                    if (j>1) {
+                        vertex(old,lastColor,alpha); vertex(v,hue,alpha); vertex(row[i],lastColor,alpha);
+                    }
+                }
+                prev = v;
+                old = row[i];
+                row[i] = v;
+            }
+            lastColor = hue;
+        }
+    }
+
+    private void glow(Vec3 c,double r,int color,double alpha) {
+        Vec3 x = screenX(), y = screenY(), last = c.add(x.scale(r));
+        for (int i=1;i<=24;i++) {
+            Vec3 next = c.add(radial(x,y,TAU*i/24,r));
+            vertex(c,color,alpha); vertex(last,color,0); vertex(next,color,0);
+            last = next;
+        }
+    }
+
+    private Vec3 spiral(double q, int sign) {
+        Vec3 center = from;
+        double span = 1.05;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null && mc.options.getCameraType().isFirstPerson()
+                && from.lengthSqr() < 4.0) {
+            // First-person Gojo framing: blue & red orbit around the viewport perimeter and converge at the crosshair.
+            Vec3 look = mc.player.getViewVector(mc.getFrameTime());
+            center = look.scale(1.38);
+            span = .88;
+        }
+        return center.add(radial(screenX(),screenY(),q*TAU,sign*span*pow(1-q,3)));
+    }
+
+    private void spindle(boolean ink) {
+        // Packet scale is the layer ratio. Keep progress monotone across renewals.
+        double q = min(1,max(1-remainingFraction,min(1,elapsed/9)*s));
+        Minecraft mc = Minecraft.getInstance();
+        boolean fp = mc.player != null && mc.options.getCameraType().isFirstPerson()
+                && from.lengthSqr() < 4.0;
+        opacity = fp ? (.16+.58*q) : (.25+.75*q);
+        for (int sign=-1;sign<=1;sign+=2) {
+            int hue = sign<0 ? 0x147BFF : 0xFF143E;
+            int core = sign<0 ? 0x030923 : 0x260209;
+            Vec3 c = spiral(q,sign);
+            double radius = fp ? (.12+.07*q) : (.15+.09*q);
+            if (ink) sphere(c,radius,core,mix(core,hue,.24),hue,1);
+            else {
+                glow(c,radius*1.94,hue,.26);
+                for (int i=1;i<=12;i++) {
+                    double k = 1-i/12.;
+                    Vec3 next = spiral(max(0,q-i*.014),sign);
+                    ribbon(c,next,.058*(k+1./12)/s,.058*k/s,hue,k+.08,k);
+                    c = next;
+                }
+            }
+        }
+    }
+
+    private void cannon(boolean ink) {
+        double q = min(1,age/13), r = .54*s;
+        Vec3 start = from.add(axis.scale(.78));
+        Vec3 head = start.lerp(to,q);
+        Vec3 tail = start.lerp(to,max(0,q-.36));
+        opacity = smooth((16-age)/3);
+        if (age>=16) return;
+        if (ink) {
+            ribbon(head,tail,.49,0,0x170528,.93,0);
+            sphere(head,r,WHITE,0x7414D0,0x100318,1);
+        } else {
+            if (age<3) flash(start,1.32*s*(1-age/3),0xE4BFFF);
+            ribbon(head,tail,.26,0,0x9319FF,.69,0);
+            ribbon(head,tail,.073,0,0xF4CAFF,.97,0);
+            glow(head,r*1.6,0x8012FF,.28);
+            glow(head,r*.72,WHITE,.85);
+        }
+    }
+    private void rime() {
+        double travel = min(1,age/5);
+        Vec3 head = from.lerp(to,travel);
+        Vec3 side = radial(right,up,.58,1);
+        opacity = smooth((8-age)/3);
+        Vec3 prev = null, back = null;
+        for (int i=0;i<=48 && age<8;i++) {
+            double u = i/48., a = (u-.5)*2.68, k = sin(PI*u);
+            Vec3 edge = head.add(side.scale(s*1.6*sin(a))).add(axis.scale(s*1.6*(cos(a)-1)));
+            Vec3 trail = edge.subtract(axis.scale(.54*s*k*k));
+            if (prev!=null) {
+                vertex(prev,0xBAFFFF,.87); vertex(edge,0xBAFFFF,.87); vertex(back,0x337EFF,0);
+                vertex(back,0x337EFF,0); vertex(edge,0xBAFFFF,.87); vertex(trail,0x337EFF,0);
+                line(prev,edge,.022,0xECFFFF,k);
+                line(prev,edge,.079,0x44BAFF,k*.29);
+            }
+            prev = edge;
+            back = trail;
+        }
+        for (int i=0;i<28;i++) {
+            double u = i/28., q = (age-5*u)/13;
+            if (q<0 || q>=1) continue;
+            opacity = 1-smooth(q);
+            Vec3 c = from.lerp(to,u).add(side.scale(s*sin(i*17)*(.92+.31*q))).add(0,-q*q*s,0);
+            if (i%3==0) glow(c,.56*s,0x81DFFF,.13);
+            flash(c,s*(.048+.023*sin(i+age)),0xACF3FF);
+        }
+    }
+    private void brand(boolean ink) {
+        opacity *= smooth((1-t)*3);
+        if (p.seed!=0) {
+            int marks = p.seed>>>24;
+            Vec3 x = screenX(), y = screenY();
+            double radius = .46*min(1.25,max(.8,s));
+            if (ink) {
+                arcLine(from,x,y,radius,0,TAU,.044/s,0x430817,.86);
+                return;
+            }
+            ring(from,x,y,radius,64,0,SCARLET,.8);
+            for (int i=0;i<marks;i++) {
+                Vec3 d = radial(x,y,PI/2-i*TAU/max(5,marks),radius);
+                ribbon(from.add(d),from.add(d.scale(.36)),.058/s,0,SCARLET,1,.72);
+                flash(from.add(d),.078,0xFF9581);
+            }
+            return;
+        }
+        Vec3 u = radial(right,up,.61,1);
+        double sweep = smooth(age/6);
+        Vec3 center = from.lerp(to,sweep);
+        double a = sweep*2.4-2.65;
+        arcLine(center,axis,u,1.38*s,a,2.48,ink?.28:.095,ink?OBSIDIAN:SCARLET,.98);
+        if (ink) return;
+        arcLine(center,axis,u,1.52*s,a,2.48,.017,0xFF9B85,.97);
+    }
+
+    private void lotus(boolean ink) {
+        opacity = smooth((1-t)*2);
+        double r = s*(.28+2.12*smooth(age/7));
+        for (int i=0;i<8;i++) {
+            double a = i*PI/4+t*.46;
+            Vec3 end = from.add(radial(X,Z,a,r)).add(0,r*(i%2==0?.32:.82),0);
+            Vec3 mid = from.lerp(end,.51).add(0,-.32*r,0);
+            Vec3 tangent = radial(X,Z,a+PI/2,r*.22);
+            for (int j=-1;j<=1;j+=2) {
+                Vec3 b = mid.add(tangent.scale(j));
+                if (ink) tri(from,b,end,OBSIDIAN,.91);
+                else {
+                    ribbon(from,b,.08,.042,SCARLET,.73,1);
+                    ribbon(b,end,.042,0,0xFF4850,1,.56);
+                }
+            }
+            if (!ink) ribbon(from,end,.046,0,0xFF9C8A,1,.6);
+        }
+        if (!ink) sparks(from,t*1.8,SCARLET,WHITE);
+    }
+
+    private void gale() {
+        double spin = age*1.14+phase, burst = max(0,(age-14)/8);
+        Vec3 c = from.lerp(to,min(1,age/14));
+        opacity = smooth((1-t)*5);
+        double r = s*(.65+.37*burst);
+        ring(c,right,up,r*.74,compact?12:24,spin,0x44FF9E,.75);
+        for (int i=0;i<10;i++) {
+            double a = spin+i*TAU/10;
+            Vec3 tip = c.add(radial(right,up,a,r));
+            Vec3 root = c.add(radial(right,up,a-.73,r*.55));
+            tri(root,tip,c.add(radial(right,up,a-.17,r*.44)),0x2BE583,.56);
+            ribbon(root,tip,.036,0,0xE8FF87,1,.9);
+        }
+        for (int i=0;i<(compact?10:24);i++) {
+            double q = (i*.618+age*.09)%1;
+            Vec3 leaf = from.lerp(to,min(1,max(0,(age-q*6)/14)))
+                    .add(radial(right,up,phase+i*2.4+age*.27,s*(.38+q+burst*2)));
+            Vec3 d = radial(right,up,i+spin,.16*s);
+            Vec3 w = axis.scale(.054*s);
+            tri(leaf.add(d),leaf.subtract(d),leaf.add(w),i%3==0?0xE9FF79:0x4CFF97,.85*(1-q));
+        }
+    }
+
+    private void flurry() {
+        boolean centered = (p.seed >>> 16) != 0;
+        int count = compact ? 12 : 12+(p.seed&65535)%5;
+        for (int i=0;i<count;i++) {
+            double q = (age-13.0*i/(count-1))/5;
+            if (q<0 || q>1) continue;
+            double a = i*2.4+phase;
+            Vec3 start = centered ? from.add(radial(X,Z,a,1.8*s)).add(0,(1+i%4*.52)*s,0) : from;
+            Vec3 end = centered ? to.add(radial(X,Z,a+.5,.34*s)) :
+                    to.add(radial(right,up,a,(.42+i%5*.4)*s));
+            Vec3 tip = start.lerp(end,q), tail = start.lerp(end,max(0,q-.46));
+            int color = PRISM[i%7];
+            ribbon(tail,tip,.06,0,color,.45,1);
+            ribbon(tail,tip,.022,0,WHITE,.93,1);
+            star(tip,right,up,.17*s*sin(PI*q),a+t,color);
+        }
+    }
+
+    private void saber() {
+        opacity = smooth((1-t)*2);
+        double a = -2.96+2.56*smooth(age/7);
+        Vec3 u = radial(right,up,phase,1);
+        double r = from.distanceTo(to);
+        arcLine(from,axis,u,r*.87,a-.33,2.04,.19,p.inheritedColor,.63);
+        arcLine(from,axis,u,r,a,2.04,.125,p.primaryColor,.94);
+        arcLine(from,axis,u,r,a,2.04,.026,WHITE,1);
+        if (!compact) arcLine(from,axis,u,r*1.08,a+.23,1.78,.017,p.inheritedColor,.85);
+    }
+
+    private void quartet(boolean ink) {
+        opacity = smooth(age/2)*smooth((1-t)*3);
+        double r = s*(.38+.62*smooth(age/5));
+        int n = compact ? 32 : 72;
+        for (int i=0;i<n;i++) {
+            double a = TAU*i/n+phase+age*.41, b = a+TAU/n;
+            Vec3 l = from.add(radial(X,Z,a,r)).add(0,.23*sin(4*a-age),0);
+            Vec3 h = from.add(radial(X,Z,b,r)).add(0,.23*sin(4*b-age),0);
+            if (ink) {
+                Vec3 m = from.lerp(l,.74).add(0,-.18,0), k = from.lerp(h,.74).add(0,-.18,0);
+                tri(l,h,m,OBSIDIAN,.84);
+                tri(m,k,h,OBSIDIAN,.84);
+                line(l,h,.14/s,OBSIDIAN,.92);
+            } else {
+                line(l,h,.061/s,VIOLET,.83);
+                double f = (double)(i%(n/4))/(n/4);
+                Vec3 d = radial(X,Z,a,.14*cos(f*TAU)).add(0,.21*sin(f*TAU),0);
+                Vec3 e = radial(X,Z,b,.14*cos(f*TAU+4*TAU/n)).add(0,.21*sin(f*TAU+4*TAU/n),0);
+                ribbon(l.add(d),h.add(e),.03/s,.03/s,THREADS[i*4/n],.22+.78*f,.26+.74*f);
+            }
         }
     }
 
@@ -472,15 +1790,16 @@ public final class ChordFxRenderer {
     private void nova() {
         int gold = tint(0xffac32);
         if (age<12) {
-            double r = s*(.035+.29*pow(age/12,2));
-            crystal(from,r,gold);
-            star(from,X,Y,r*1.4,phase,WHITE);
-            star(from,Z,Y,r*1.4,phase,gold);
-            ring(from,X,Z,1.23*r,32,phase,gold,.68);
-            ring(from,X,Z,1.55*r,32,phase,gold,.32);
+            double q = age/12, r = .162*s, shake = .012*r*smooth((q-.8)*5)*(1-smooth((q-.97)/.03));
+            Vec3 core = from.add(shake*sin(age*6),shake*cos(age*5),shake*sin(age*7));
+            double fill = r*(1-pow(1-q,3)) - shake*(1.8+sin(age*5.7));
+            sphere(core,fill,WHITE,WHITE,WHITE,.96);
+            sphere(from,r,0xFFDF68,0xFFC128,0xFFAE20,.18);
+            ring(from,screenX(),screenY(),r,80,0,gold,.88);
+            glow(from,r*1.48,gold,.22);
             return;
         }
-        double q = (age-12)/20, r = s*(.32+.68*sqrt(q));
+        double q = (age-12)/20, r = s*(.16+.84*sqrt(q));
         opacity = 1-q*q;
         for (int i=0;i<16;i++) {
             double y = (i-7.5)/8;
@@ -535,36 +1854,45 @@ public final class ChordFxRenderer {
         }
     }
 
-    private void lance() {
-        Vec3 tip = from.lerp(to,t), neck = tip.subtract(axis.scale(.69*s));
-        Vec3 end = tip.subtract(axis.scale(2.3*s));
-        int red = tint(0xff214f);
-        tube(neck,tip,.13*s,0,4,red,.64);
-        line(tip,end,.024,0xffd0ad,.95);
-        line(neck,end,.057,red,.64);
-        for (int i=0;i<6;i++) {
-            Vec3 d = radial(right,up,phase+i*PI/3,.22*s);
-            ribbon(end.add(axis.scale(.56*s)),end.add(d).subtract(axis.scale(.64*s)),.048,0,red,.8,0);
+    private void lance(boolean ink) {
+        Vec3 c = from.lerp(to,t);
+        Vec3 normal = up.scale(-.86).add(axis.scale(.51)).normalize();
+        Vec3 x = radial(right,normal.cross(right),phase+age*.84,s);
+        Vec3 y = normal.cross(x), z = normal.scale(s);
+        var flower = ChordObjMeshRegistry.get().crimsonBlossom();
+        if (ink) {
+            if (flower!=null) {
+                mesh(flower,"petals",c,x,y,z,0xE4113F,1,false);
+                mesh(flower,"core",c,x,y,z,0xFFF2A8,1,true);
+            }
+            return;
         }
+        if (flower!=null) {
+            for (var face : flower.faces()) {
+                if (!face.group().equals("petals") || basis(face.normal(),x,y,z).dot(c)>0) continue;
+                for (Vec3 v : new Vec3[]{face.a(),face.b(),face.c()}) {
+                    double k = smooth(v.length()*2);
+                    vertex(c.add(basis(v,x,y,z)),mix(0xFF773A,0xFF418A,k),.15+.44*k);
+                }
+            }
+        } else star(c,x.normalize(),y.normalize(),.5*s,0,SCARLET);
+        flash(c,.19*s,0xFFF4A3);
+        ribbon(c,from.lerp(to,max(0,t-.29)),.13,0,SCARLET,.55,0);
     }
 
     private void blossom() {
-        int red = tint(0xff2456);
-        opacity = smooth((1-t)*6);
-        if (t<.36) star(from,X,Y,.3*s*(1-t/.36),phase,0xffb673);
-        for (int j=0;j<2;j++) for (int i=0;i<8;i++) {
-            double delay = j*.16+i*.013;
-            if (t<=delay) continue;
-            double q = (t-delay)/(1-delay), a = phase+(i+.5*j)*PI/4+.31*q;
-            Vec3 u = radial(X,Z,a,1).add(0,j==0?.16:-.16,0).normalize();
-            Vec3 v = radial(X,Z,a+PI/2,.046*s);
-            Vec3 tip = from.add(u.scale(s*(1-pow(1-q,2))));
-            Vec3 tail = tip.subtract(u.scale(.17*s)), c = tip.lerp(tail,.62);
-            int color = j==0 ? red : mix(red,0xffba9a,.46);
-            tri(tip,c.add(v),tail,color,.87);
-            tri(tip,c.subtract(v),tail,color,.52);
-            line(tip,tail,.006,WHITE,.88);
-            ribbon(tail,from.lerp(tail,.54),.005,0,color,.84,0);
+        opacity = 1-smooth((t-.35)/.65);
+        if (t<.22) flash(from,.37*s*(1-t/.22),HONEY);
+        for (int i=0;i<16;i++) {
+            double a = phase+i*2.4, angle = a+age*(.25+.09*cos(i));
+            Vec3 d = radial(X,Z,a,s*(1-pow(1-t,3))*(.78+.21*sin(i*9)));
+            Vec3 c = from.add(d).add(0,s*t*(.73+.42*sin(i*7)-1.09*t),0);
+            Vec3 u = radial(screenX(),screenY(),angle,.065*s);
+            Vec3 v = radial(screenX(),screenY(),angle+PI/2,.031*s*(.58+.42*cos(angle*2)));
+            Vec3 tip = c.add(u), root = c.subtract(u);
+            tri(tip,c.add(v),root,0xFF1756,.84);
+            tri(tip,c.subtract(v),root,0xFF795F,.56);
+            flash(c.subtract(d.scale(.29)).add(0,t*.61,0),.024*s*(1+.4*sin(age+i)),0xFFDE83);
         }
     }
 
@@ -809,6 +2137,7 @@ public final class ChordFxRenderer {
             case FX_STARFALL_METEOR -> {
                 focus = from.lerp(to,t*t);
                 meteor(focus);
+                if (t>=1) return;
             }
             case FX_SPIRIT_TREE -> tree();
             case FX_SPIRIT_PULSE -> pulse();
@@ -823,9 +2152,7 @@ public final class ChordFxRenderer {
                 relay(focus);
             }
             case FX_METRONOME_PULSE -> focus = metronome();
-            case FX_HOURGLASS_ECHO -> focus = hourglass();
-            case FX_SINGULARITY_WELL -> well();
-            case FX_SINGULARITY_COLLAPSE -> collapse();
+            case FX_SINGULARITY_COLLAPSE -> { collapse(); return; }
             case FX_DANDELION_SPORE -> focus = spore();
             case FX_FROST_CLUSTER -> frost();
             case FX_TESLA_ARC -> {
@@ -866,19 +2193,36 @@ public final class ChordFxRenderer {
             }
             return;
         }
-        double u = (age-p.durationTicks)/12;
-        opacity = 1-u;
-        Vec3 c = to.add(0,.06,0);
-        for (int i=0; i<2; i++) {
-            double r = (.18+2.2*(2*u-u*u))*s*(1-i*.31);
-            double angle = phase+(1-2*i)*u*1.6;
-            int color = i == 0 ? rim : base;
-            ring(c,X,Z,r,40,angle,color,.8);
-            star(c,X,Z,r*1.24,angle,color);
+        starSplash(to,(age-p.durationTicks)/12,2.2*s,0xFFE3A3);
+    }
+
+    private void starSplash(Vec3 impact, double q, double radius, int tint) {
+        Vec3 c = impact.add(0,.045,0), x = screenX(), y = screenY();
+        opacity = smooth((1-q)*1.55);
+        double r = radius*(1-pow(1-q,3));
+        Vec3 prev = c.add(X.scale(r));
+        for (int i=1;i<=72;i++) {
+            Vec3 next = c.add(radial(X,Z,TAU*i/72,r));
+            line(prev,next,.008/s,tint,.52*(1-q));
+            prev = next;
         }
-        for (int i=0; i<8; i++) {
-            Vec3 spark = c.add(radial(X,Z,phase+i*PI/4,(.22+u*1.7)*s)).add(0,u*s*(1+i%3*.45),0);
-            star(spark,X,Y,.14*s,phase+u,i%2==0 ? base : rim);
+        int n = 5+(p.seed&3);
+        for (int i=0;i<n;i++) {
+            double a = phase+i*TAU/n+.19*sin(i*43);
+            int hue = p.fxType==FX_STARFALL_METEOR && i%2==0 ? 0xDCC1FF : tint;
+            Vec3 drift = radial(X,Z,a,radius*(.64+.22*cos(i*17)));
+            double lift = min(1.65,radius*.62)*(3.5+sin(i*23));
+            Vec3 last = null;
+            for (int j=0;j<=10;j++) {
+                double u = max(0,q-j*.024), k = 1-j*.1;
+                Vec3 v = c.add(drift.scale(u)).add(0,lift*u*(1-u),0);
+                if (last==null) {
+                    star(v,x,y,.105+.022*cos(i),a+q*3,hue);
+                    star(v,x,y,.052,a+q*3+PI/4,WHITE);
+                } else ribbon(last,v,.012*(k+.1)/s,.012*k/s,hue,.66*(k+.1),.66*k);
+                if (u==0) break;
+                last = v;
+            }
         }
     }
 
@@ -1036,63 +2380,69 @@ public final class ChordFxRenderer {
         return bob;
     }
 
-    private Vec3 hourglass() {
-        opacity = min(1,5*(1-t));
+    private void hourglass(boolean ink) {
+        opacity = smooth(5*(1-t));
         Vec3 c = from.add(0,(.86+.05*sin(age*.2))*s,0);
-        for (int sign=-1;sign<=1;sign+=2) {
-            Vec3 cap = c.add(0,sign*.56*s,0);
-            tube(c,cap,.025*s,.36*s,6,rim,.15);
-            ring(cap,Z,X,.36*s,6,0,base,.88);
-        }
         double spin = phase-age*.052;
-        ring(c,X,Z,.69*s,32,spin,rim,.39);
-        for (int i=0; i<12; i++) {
-            double a = spin+i*PI/6;
-            Vec3 d = radial(X,Z,a,s);
-            line(c.add(d.scale(.66)),c.add(d.scale(i%3==0?.81:.73)),.012,base,.84);
-            double h = ((i/12.+t*1.35)%1-.5);
-            Vec3 grain = c.add(radial(X,Z,a*5+h*4,abs(h)*.47*s)).add(0,h*s,0);
-            star(grain,d.normalize(),Y,.043*s,a,i%3==0 ? rim : base);
+        Vec3 x = radial(X,Z,spin,1.12*s), y = Y.scale(1.12*s), z = x.cross(Y);
+        var model = ChordObjMeshRegistry.get().hourglass();
+        if (ink) {
+            if (model != null) {
+                mesh(model,"frame",c,x,y,z,0xFFC875,1,false);
+                mesh(model,"sand",c,x,y,z,HONEY,1,true);
+                mesh(model,"glass",c,x,y,z,0xC4F6FF,.29,false);
+            }
+            return;
         }
-        return c;
+        if (model != null) mesh(model,"sand",c,x,y,z,0xFFB642,.44,true);
+        else for (int sign : new int[]{-1,1}) tube(c,c.add(0,.52*s*sign,0),.025*s,.32*s,32,0xCAFAFF,.23);
+        ring(c,X,Z,.69*s,96,spin,0xFFE4A6,.48);
+        for (int i=0;i<12;i++) {
+            Vec3 d = radial(X,Z,spin+i*PI/6,s);
+            line(c.add(d.scale(.66)),c.add(d.scale(i%3==0?.81:.73)),.009,HONEY,.84);
+            if (i%3==0) flash(c.add(d.scale(.69)),.053*s,WHITE);
+        }
     }
 
-    private void well() {
-        opacity = min(1,(1-t)*6);
-        Vec3 n = from.normalize(), u = perpendicular(n), v = n.cross(u);
-        // Additive blending leaves the eye hollow.
-        ring(from,u,v,.27*s,24,phase,0x742DFF,.77);
-        ring(from,u,v,.22*s,24,phase,WHITE,.89);
-        for (int i=0; i<2; i++) {
-            double a = phase+age*(i==0?.32:-.24);
-            Vec3 tilt = radial(X,Z,a+PI/2,.8).add(0,i==0?.6:-.6,0);
-            ring(from,radial(X,Z,a,1),tilt,(.66+i*.29)*s,32,a,i==0?base:rim,.68);
+    private boolean overlay;
+
+    private void well(boolean inner) {
+        // Server dispatches collapse at tick 26 despite the 30-tick well lifetime.
+        double q = age/26;
+        if (q>=1) return;
+        double pull = pow(max(0,(q-.7)/.28),3);
+        double size = s*(1-pull);
+        if (inner) {
+            if (pull>=1) flash(from,.15*s,0xDAB8FF);
+            else {
+                Vec3 x = screenX(), y = screenY();
+                ring(from,x,y,.27*size,64,phase,0x984CFF,.86);
+                ring(from,x,y,.22*size,64,phase,0xEBDFFF,.91);
+                flash(from.add(radial(x,y,age*.33,.27*size)),.064*size,WHITE);
+            }
+            return;
         }
-        for (int i=0; i<9; i++) {
+        if (pull>=1) return;
+        for (int i=0;i<2;i++) {
+            double a = phase+(age+pull*5)*(i==0?.32:-.24);
+            Vec3 tilt = radial(X,Z,a+PI/2,.8).add(0,i==0?.6:-.6,0);
+            ring(from,radial(X,Z,a,1),tilt,(.66+i*.29)*size,72,a,i==0?VIOLET:0xEBDFFF,.68);
+        }
+        for (int i=0;i<9;i++) {
             Vec3 last = from;
-            for (int j=0; j<=6; j++) {
-                double q = ((i*.37+2-t*1.9)%1)*.72+j*.046;
-                Vec3 point = from.add(radial(X,Z,phase+i*TAU/9+age*.16-q*3,(.25+q*1.7)*s))
-                        .add(0,sin(i*4)*q*.62*s,0);
-                if (j>0) ribbon(last,point,.015,.009,i%2==0?base:rim,(7-j)*.12,(6-j)*.12);
+            for (int j=0;j<=6;j++) {
+                double u = ((i*.37+2-q*1.9)%1)*.72+j*.046;
+                Vec3 point = from.add(radial(X,Z,phase+i*TAU/9+age*.16-u*3,(.25+u*1.7)*size))
+                        .add(0,sin(i*4)*u*.62*size,0);
+                if (j>0) ribbon(last,point,.015,.009,i%2==0?VIOLET:WHITE,(7-j)*.12,(6-j)*.12);
                 last = point;
             }
         }
     }
 
     private void collapse() {
-        double q = max(0,(age-3)/(p.durationTicks-3.0));
-        opacity = 1-q*q;
-        double r = s*(.06+max(0,1-age/3)+2.05*sqrt(q));
-        ring(from,X,Z,r,36,phase,rim,.83);
-        ring(from,X,new Vec3(0,.42,.91),r*.76,32,-phase,base,.71);
-        star(from,X,Y,s*(.12+.32*exp(-abs(age-3))),0,WHITE);
-        for (int i=0; i<8; i++) {
-            Vec3 d = radial(X,Z,phase+i*PI/4,1);
-            Vec3 tip = from.add(d.scale(r));
-            ribbon(tip,tip.add(d.scale(.48*s)),.028,0,rim,.87,0);
-            star(tip,d,Y,.13*s,0,base);
-        }
+        opacity = 1-smooth(t);
+        ring(from,X,new Vec3(0,.26,.966),s*(.03+2.05*sqrt(t)),96,phase,0xDFBCFF,1);
     }
 
     private Vec3 spore() {
@@ -1268,9 +2618,29 @@ public final class ChordFxRenderer {
     }
 
     private void swords(boolean ink) {
+        if ((p.seed & 0x80000000)!=0) {
+            int index = (p.seed>>>16)&255;
+            double fall = 4.3+.55*sin(phase+index*2.4);
+            double hit = max(0,age-fall), q = min(1,age/fall);
+            opacity = smooth(age*2)*smooth((1-t)*2.8);
+            Vec3 tip = to.lerp(from,q*q);
+            Vec3 side = radial(right,up,phase+index,1);
+            Vec3 hilt = tip.add(axis.scale(1.38*s)).add(side.scale(.09*s*sin(hit*6)*exp(-hit)));
+            Vec3 guard = side.scale(.21*s);
+            int hue = ink ? INK : 0x98FFF5;
+            ribbon(hilt,tip,ink?.112:.078,0,hue,.78,1);
+            line(hilt.subtract(guard),hilt.add(guard),ink?.043:.024,ink?INK:HONEY,1);
+            line(hilt,hilt.add(axis.scale(.28*s)),.023,hue,1);
+            if (!ink) {
+                line(tip,hilt,.012,WHITE,.9);
+                if (hit>0) flash(tip,.26*s*exp(-hit),HONEY);
+            }
+            return;
+        }
+        if ((p.seed & 0x40000000)==0) return;
         opacity = smooth(t*9)*smooth((1-t)*8);
         double spin = phase+age*.021, r = 2.45*s;
-        int gold = tint(0xffd37d), frost = tint(0x98fff5);
+        int gold = tint(0xffd37d);
         if (ink) {
             arcLine(to,X,Z,.88*r,spin,TAU,.22,INK,.76);
             arcLine(to,X,Z,.88*r,spin+PI,TAU,.22,INK,.62);
@@ -1278,25 +2648,6 @@ public final class ChordFxRenderer {
             ring(to,X,Z,r,56,spin,gold,.54);
             ring(to,X,Z,.74*r,48,spin,gold,.46);
             bagua(to,r,spin,gold,.82);
-        }
-        for (int i=0;i<15;i++) {
-            double a = phase+i*2.4, q = (t-.06-.095*(i%5))/.36;
-            Vec3 d = radial(X,Z,a,1);
-            if (ink) {
-                ribbon(to.add(d.scale(.66*r)),to.add(d.scale(.27*r)),.067,0,INK,.75,.35);
-                continue;
-            }
-            if (q<0 || q>=1.5) continue;
-            Vec3 offset = d.scale(r*(.18+.5*sqrt(i/15.)));
-            Vec3 foot = from.add(offset).add(0,.055,0);
-            Vec3 tip = to.add(offset).lerp(foot,min(1,q*q));
-            Vec3 hilt = tip.add(0,1.38*s,0);
-            double fade = 1-smooth((q-1)*2);
-            ribbon(hilt,tip,.084,0,frost,.44*fade,.89*fade);
-            line(hilt,tip,.012,WHITE,.65*fade);
-            line(hilt.subtract(d.scale(.21*s)),hilt.add(d.scale(.21*s)),.024,gold,fade);
-            line(hilt,hilt.add(0,.28*s,0),.023,frost,fade);
-            if (q>1) ring(foot,X,Z,(q-1)*s,16,a,frost,.55*fade);
         }
     }
 
@@ -1408,26 +2759,46 @@ public final class ChordFxRenderer {
     }
 
     private void cut() {
-        int hue = tint(0xbe94ff);
-        if (t<.35) {
-            double q=t/.35;
-            opacity=smooth(q*4);
-            crystal(from,s*(.83-.32*q),hue);
-            ring(from,right,up,s*(1.1-.6*q),36,phase,hue,.49);
+        double split = min(p.durationTicks-1,ChordConfig.dimensionCutDelayTicks());
+        if (age>=split) {
+            iceBurst(from,(age-split)/(p.durationTicks-split),1.55);
             return;
         }
-        double q=(t-.35)/.65;
-        opacity=1-smooth(q);
-        for (int i=0;i<14;i++) {
-            Vec3 d=radial(right,up,phase+i*2.4,1).add(axis.scale(.67*sin(i*7))).normalize();
-            Vec3 c=from.add(radial(X,Y,i*5,.48*s));
-            Vec3 span=d.scale(s*(1.45+.69*sin(i)+sqrt(q)));
-            int color=i%3==0 ? 0xffda90 : hue;
-            ribbon(c.subtract(span),c,0,.032,color,0,.93);
-            ribbon(c,c.add(span),.032,0,0xe8faff,1,0);
-            Vec3 shard=c.add(d.scale(s*(.43+2.1*sqrt(q))));
-            tri(shard,shard.add(d.scale(.32*s)),shard.add(radial(right,up,i+q*8,.16*s)),color,.57);
+        boolean white = age>=split-.56;
+        for (int i=0;i<7;i++) {
+            double dt = age-i*(split-.65)/7;
+            if (dt<0) break;
+            Vec3 d = radial(screenX(),screenY(),phase+i*2.4,1);
+            Vec3 c = from.add(radial(X,Z,i*5,.53*s)).add(0,.46*s*sin(i*7),0);
+            Vec3 span = d.scale(s*(1.65+.41*sin(i)));
+            int color = white ? WHITE : i%2==0 ? 0x4194FF : 0x82E7FF;
+            for (int sign=-1;sign<=1;sign+=2) {
+                Vec3 tip = c.add(span.scale(sign));
+                ribbon(c,tip,white?.045:.016,0,color,white?1:.75+.25*exp(-dt),0);
+                ribbon(c,tip,.069,0,white?WHITE:0x184FFF,.12+.33*exp(-dt*3),0);
+            }
         }
+    }
+
+    private void iceBurst(Vec3 center,double q,double spread) {
+        double saved = opacity;
+        opacity *= 1-smooth(q);
+        Vec3 x = screenX(), y = screenY();
+        boolean wave = p.fxType==FX_GLACIER_SURGE;
+        for (int i=0;i<(compact?12:23);i++) {
+            double a = phase+i*2.4, spin = a+q*(5+3*cos(i));
+            Vec3 d = radial(X,Z,a,s*spread*(.67+.32*sin(14*i))*(1-exp(-4*q)));
+            Vec3 c = center.add(d).add(0,s*q*(1.36+1.42*sin(i*7)-2.38*q),0);
+            Vec3 u = radial(x,y,spin,s*(.105+.051*cos(i)));
+            Vec3 v = radial(x,y,spin+PI/2,.052*s*cos(spin*.83));
+            Vec3 tip = c.add(u), tail = c.subtract(u.scale(.68));
+            tri(tip,c.add(v),tail,0x58BEFF,.38);
+            tri(tip,c.subtract(v),tail,0xC6F5FF,.55);
+            line(tip,c.add(v),.006,0xD6FFFF,.56);
+            flash(c.add(d.scale(.24)),s*(.034+.014*sin(i+age)),0xBDEFFF);
+            if (wave && i%3==0) glow(center.add(d).add(0,-1.68,0),.57*s,0x9ADFFF,.12);
+        }
+        opacity = saved;
     }
 
     private void laserRing() {
@@ -1470,4 +2841,295 @@ public final class ChordFxRenderer {
             c=next;
         }
     }
+    private static final int[] SPECTRUM = {0xFF285B,0xFF8129,0xFFE343,0x46FF84,0x28E7FF,0x4862FF,0xC04BFF};
+    private static final int[] JEWELS = {0xED204B,0x17C97E,0xFFBD32,0x63CDFF};
+    private static final int[] METEORS = {0xFFE066,0xFF66B2,0xFF8C3B};
+    private static final int[] CHORUS = {0x7DF9FF,0xFF70B6,0xFFE066,0x95FFAB,0xAB79FF};
+    private static final int ICE_BLUE = 0x38C6FF, EMERALD = 0x4BF5A8;
+    private static final ResourceLocation CAT = new ResourceLocation("chord","textures/fx/meow_star.png");
+    private static final ResourceLocation BEAM = new ResourceLocation("chord","textures/fx/terra_beam_sword.png");
+    private boolean itemRendered;
+    private final boolean trailing;
+
+    private Vec3 screenX() {
+        return new Vec3(Minecraft.getInstance().gameRenderer.getMainCamera().getLeftVector()).scale(-1);
+    }
+
+    private Vec3 screenY() {
+        return new Vec3(Minecraft.getInstance().gameRenderer.getMainCamera().getUpVector());
+    }
+
+    private void flash(Vec3 center, double r, int color) {
+        star(center,screenX(),screenY(),r,.1*sin(age),color);
+    }
+
+    private void finale(boolean ink) {
+        switch (p.fxType) {
+            case FX_TRUE_EXCALIBUR_ARC, FX_TERRA_SLASH, FX_TERRA_SPIN,
+                    FX_TERRA_CRESCENT, FX_HORSEMAN_SLASH -> sweep(ink);
+            case FX_HORSEMAN_PUMPKIN, FX_FESTIVE_STAR, FX_FESTIVE_BAUBLE -> ornament(ink);
+            case FX_MEOW_TRAIL -> rainbow(ink);
+            case FX_TERRA_BEAM_SWORD -> {
+                Vec3 c = from.lerp(to,t);
+                Vec3 across = radial(right,up,.52+age*.14,1);
+                opacity = .72;
+                sprite(BEAM,c,across.scale(.91*s),axis.scale(.91*s),axis.cross(across).scale(.91*s/24));
+                line(c.subtract(axis.scale(.4*s)),c.add(axis.scale(.72*s)),.018,WHITE,.94);
+                dust(c,3*s,EMERALD);
+            }
+            case FX_STAR_WRATH_METEOR -> {
+                int color = METEORS[Math.floorMod(p.seed,3)];
+                Vec3 head = from.lerp(to,t*t), tail = from.lerp(to,max(0,t*t-.72));
+                ribbon(head,tail,.61,0,color,.48,0);
+                ribbon(head,tail,.21,0,WHITE,.95,0);
+                for (int i=0;i<5;i++) ribbon(head,tail.add(radial(right,up,i*TAU/5,.43*s)),.046,0,color,.92,0);
+                flash(head,1.36*s,color);
+                star(head,screenX(),screenY(),.72*s,PI/4,WHITE);
+                dust(head,6*s,color);
+            }
+            case FX_ZENITH_ORBIT -> orbitTrail();
+            default -> finaleBurst();
+        }
+    }
+
+    // Positive angle is toward the caster's right. Decreasing angles travel left.
+    private void sweep(boolean ink) {
+        boolean holy = p.fxType == FX_TRUE_EXCALIBUR_ARC;
+        boolean spin = p.fxType == FX_TERRA_SPIN;
+        boolean fire = p.fxType == FX_HORSEMAN_SLASH;
+        boolean wave = p.fxType == FX_TERRA_CRESCENT;
+        boolean reverse = p.fxType == FX_TERRA_SLASH && (p.seed & 1) != 0;
+        double q = wave ? max(0,(age-3)/(p.durationTicks-3.0)) : t;
+        double radius = holy || spin ? s : wave ? 2.45*s : fire ? 2.25*s : from.distanceTo(to);
+        Vec3 wing = spin ? X : radial(right,up,holy || fire ? 0 : reverse ? .32 : -.32,1);
+        Vec3 forward = spin ? Z : axis;
+        Vec3 head = from.lerp(to,q);
+        if (wave && age < 3) {
+            if (!ink) for (int i=0;i<3;i++) {
+                Vec3 d = radial(right,up,i*TAU/3+age*.48,1.6*s);
+                Vec3 tip = from.add(axis.scale(.52*s)).add(d.scale(1-smooth(age/3)));
+                ribbon(tip,tip.add(d.scale(.56)),.12,0,i==1?ICE_BLUE:EMERALD,.92,0);
+                flash(tip,.21*s,WHITE);
+            }
+            return;
+        }
+        Vec3 center = wave ? head.subtract(axis.scale(radius)) : from;
+        double span = wave ? 2.45 : spin ? 4.48 : PI;
+        double start = spin ? age*.64 : wave ? span/2 : PI*(.75-.5*smooth(q));
+        double fade = smooth((1-q)*3.5);
+        if (ink) {
+            int n = compact ? 24 : 48;
+            slashes = new Stroke[holy ? 2 : 1][n+1];
+            for (int layer=0;layer<slashes.length;layer++) {
+                double outer = radius*(1-layer*.115);
+                for (int i=0;i<=n;i++) {
+                    double u = (double)i/n;
+                    Vec3 dir = radial(forward,wing,(start-span*u)*(reverse?-1:1),1);
+                    int hue = holy ? (layer==0?0xFF8EC8:0xFFE48A) : fire ? 0xFF6B14
+                            : spin ? mix(0x17D488,EMERALD,u)
+                            : wave && u>.55 ? mix(EMERALD,0xDAFF56,(u-.55)/.45)
+                            : mix(ICE_BLUE,EMERALD,wave?u/.55:u);
+                    double width = radius*(holy?.16:wave?.43:.29)*(.42+.58*sin(PI*u));
+                    slashes[layer][i] = new Stroke(center.add(dir.scale(outer)),center.add(dir.scale(outer-width)),
+                            (float)u,fire?0x170E20:hue,hue,smooth(min(u,1-u)*10)*fade*globalOpacity);
+                }
+            }
+        } else {
+            opacity = fade;
+            if (wave) dust(head,4*s,EMERALD);
+            for (int i=0;i<(compact?6:15);i++) {
+                double u = (i*.618+q*.27)%1;
+                Vec3 point = center.add(radial(forward,wing,(start-span*u)*(reverse?-1:1),
+                        radius*(1+.085*sin(i*73+age*.42))));
+                flash(point,radius*(.023+.02*cos(age+i)),holy?(i%2==0?0xFF8EC8:0xFFE48A)
+                        :fire?0xFF7722:EMERALD);
+            }
+        }
+    }
+
+    private void dust(Vec3 head, double length, int color) {
+        length = min(length,head.distanceTo(from));
+        for (int i=0;i<(compact?7:16);i++) {
+            double q = (i*.618+age*.074)%1;
+            Vec3 c = head.subtract(axis.scale(q*length)).add(radial(right,up,i*2.4,s*(.1+.36*q)));
+            flash(c,s*(1-q)*(.125+.08*sin(age*1.8+i)),i%3==0?WHITE:color);
+        }
+    }
+
+    // The two lit faces are separated by one texel. The spine stays visible edge-on.
+    private void sprite(ResourceLocation texture, Vec3 center, Vec3 x, Vec3 y, Vec3 halfDepth) {
+        Tesselator.getInstance().end();
+        int previous = RenderSystem.getShaderTexture(0);
+        try {
+            RenderSystem.setShader(GameRenderer::getPositionTexColorShader);
+            RenderSystem.setShaderTexture(0,texture);
+            out.begin(VertexFormat.Mode.TRIANGLES,DefaultVertexFormat.POSITION_TEX_COLOR);
+            for (int sign=-1;sign<=1;sign+=2) {
+                Vec3 c = center.add(halfDepth.scale(sign));
+                Vec3 a = c.subtract(x).add(y), b = c.subtract(x).subtract(y);
+                Vec3 d = c.add(x).add(y), e = c.add(x).subtract(y);
+                maskVertex(a,0,0); maskVertex(b,0,1); maskVertex(e,1,1);
+                maskVertex(a,0,0); maskVertex(e,1,1); maskVertex(d,1,0);
+                if (texture == CAT) break;
+            }
+            Tesselator.getInstance().end();
+        } finally {
+            RenderSystem.setShaderTexture(0,previous);
+            RenderSystem.setShader(GameRenderer::getPositionColorShader);
+            out.begin(VertexFormat.Mode.TRIANGLES,DefaultVertexFormat.POSITION_COLOR);
+        }
+    }
+
+    private void ornament(boolean ink) {
+        var assets = ChordObjMeshRegistry.get();
+        if (p.fxType == FX_HORSEMAN_PUMPKIN) {
+            Vec3 c = from.lerp(to,p.durationTicks==2 ? min(1,age) : t);
+            Vec3 nose = radial(axis,up,.19,.88*s), top = radial(up,axis,-.19,-.88*s);
+            if (assets.pumpkin()!=null) {
+                if (ink) {
+                    mesh(assets.pumpkin(),"shell",c,right.scale(.88*s),top,nose,0x8D330F,1,false);
+                    mesh(assets.pumpkin(),"stem",c,right.scale(.88*s),top,nose,0x48202A,1,false);
+                }
+                mesh(assets.pumpkin(),"glow",c,right.scale(.88*s),top,nose,ink?0xFF6312:0xFF8939,1,true);
+            } else if (ink) {
+                for (int i=0;i<8;i++) {
+                    Vec3 rib = c.add(radial(right,nose.normalize(),i*PI/4,.21*s));
+                    tube(rib.subtract(top.scale(.31)),rib.add(top.scale(.31)),.145*s,.17*s,6,0xB44915,.96);
+                }
+                tube(c,c.add(top.scale(.53)),.08*s,.05*s,6,0x49202A,1);
+            } else for (int i : new int[]{-1,1})
+                flash(c.add(nose.scale(.43)).add(right.scale(.14*s*i)),.105*s,0xFF9332);
+            if (!ink) {
+                flash(c.add(nose.scale(.43)),.25*s,0xA32AFF);
+                for (int i=0;i<7;i++) {
+                    Vec3 d = radial(right,up,i*2.4,.19*s);
+                    Vec3 end = c.subtract(axis.scale(s*(1.45+.72*sin(i*31+clock*.63))));
+                    ribbon(c.add(d),end.add(d.scale(1.6)),.18,0,i%2==0?0xFF4813:0x892AFF,.8,0);
+                }
+            }
+        } else if (p.fxType == FX_FESTIVE_STAR) {
+            Vec3 c = from.lerp(to,t);
+            if (assets.star()!=null) {
+                mesh(assets.star(),null,c,up.scale(s),axis.scale(s),right.scale(s),
+                        ink?0xFFAE24:0xFFE263,ink?1:.54,!ink);
+            } else for (int i=0;i<10;i++) {
+                Vec3 a = c.add(radial(axis,up,i*PI/5,s*(i%2==0?.54:.22)));
+                Vec3 b = c.add(radial(axis,up,(i+1)*PI/5,s*(i%2==0?.22:.54)));
+                tri(c,a,b,i%2==0?0xFF9E21:0xFFDF56,ink?1:.55);
+            }
+            if (!ink) {
+                flash(c,.47*s,0xFFE066);
+                dust(c,3*s,0xFFCA42);
+            }
+        } else {
+            Vec3 c = from.lerp(to,t).add(0,(from.y-to.y)*t*(1-t),0);
+            double spin = age*.18;
+            Vec3 x = radial(X,Z,spin,.62*s), z = radial(X,Z,spin+PI/2,.62*s);
+            Vec3 y = Y.scale(.62*s);
+            int color = JEWELS[p.seed&3];
+            if (ink && assets.bauble()!=null) {
+                mesh(assets.bauble(),"ball",c,x,y,z,color,1,false);
+                mesh(assets.bauble(),"cap",c,x,y,z,0xFFDA83,1,false);
+            } else if (ink) {
+                tube(c.subtract(y.scale(.46)),c,.065*s,.28*s,10,color,.93);
+                tube(c,c.add(y.scale(.46)),.28*s,.065*s,10,color,.93);
+                tube(c.add(y.scale(.42)),c.add(y.scale(.61)),.096*s,.07*s,8,HONEY,1);
+            } else {
+                flash(c.add(y.scale(.5)),.12*s,HONEY);
+                flash(c.add(screenX().scale(.11*s)).add(Y.scale(.12*s)),.14*s,WHITE);
+            }
+        }
+    }
+
+    private void finaleBurst() {
+        if (p.fxType == FX_STAR_WRATH_BURST) {
+            starSplash(from,t,s,mix(METEORS[Math.floorMod(p.seed,3)],WHITE,.48));
+            return;
+        }
+        boolean flame = p.fxType == FX_HORSEMAN_IGNITE;
+        boolean glass = p.fxType == FX_FESTIVE_SHATTER;
+        int color = flame ? 0xFF5C12 : JEWELS[p.seed&3];
+        double r = 1.48*s*(1-pow(1-t,3));
+        opacity = smooth((1-t)*1.6);
+        if (flame) {
+            ring(from,X,Z,r,40,phase,color,.94);
+            ring(from,X,Z,r*.82,36,phase,flame?VIOLET:WHITE,.51);
+            flash(from,s*(1-t),color);
+        }
+        int count = compact ? 14 : 28;
+        for (int i=0;i<count;i++) {
+            double a = phase+i*TAU/count;
+            Vec3 d = radial(X,Z,a,r*(.85+.15*sin(i*56))).add(0,r*(.58*sin(i*17)+.55-t),0);
+            Vec3 tip = from.add(d);
+            int hue = flame ? (i%3==0?VIOLET:color)
+                    : glass ? JEWELS[(p.seed+i)&3] : SPECTRUM[i%7];
+            if (glass) {
+                Vec3 w = radial(screenX(),screenY(),a+age*.32,.065*s);
+                Vec3 h = radial(screenX(),screenY(),a+age*.32+PI/2,.155*s);
+                tri(tip.add(w),tip.subtract(w),tip.add(h),hue,.95);
+                tri(tip.add(w),tip.subtract(w),tip.subtract(h),mix(hue,WHITE,.6),.83);
+            } else {
+                ribbon(from.add(d.scale(.52)),tip,flame?.17:.036,0,hue,.68,0);
+                flash(tip,s*.19*(1-t),hue);
+            }
+        }
+    }
+
+    private Vec3 catPoint(double u) {
+        return from.lerp(to,u).add(0,.12*s*u*(1-u),0);
+    }
+
+    private void rainbow(boolean ink) {
+        double q = min(1,age);
+        opacity = smooth((5-age)/4);
+        Vec3 n = from.cross(to).normalize();
+        if (n.lengthSqr()<.5) n = screenY();
+        if (n.dot(screenY())<0) n = n.scale(-1);
+        for (int i=0;i<7;i++) {
+            Vec3 offset = n.scale((3-i)*.094*s);
+            int color = SPECTRUM[i];
+            Vec3 a = from.add(offset);
+            for (int k=1;k<=4;k++) {
+                Vec3 b = catPoint(q*k/4).add(offset);
+                line(a,b,ink?.05:.083,color,ink?.82:.26);
+                a = b;
+            }
+        }
+        if (ink && !trailing && age<2) sprite(CAT,catPoint(q),screenX().scale(.61*s),screenY().scale(.61*s),Vec3.ZERO);
+    }
+
+    private com.chordmod.chord.core.AimBasis orbitBasis;
+    private double orbitRadius;
+
+    private Vec3 orbit(double q) {
+        if (orbitBasis == null) {
+            orbitBasis = com.chordmod.chord.core.ChordAimPolicy.resolve(
+                    com.chordmod.chord.core.ChordAimPolicy.FULL_3D,axis,0);
+            orbitRadius = ChordConfig.zenithChorusOrbitRadius();
+        }
+        return com.chordmod.chord.core.ChordV090BladeManager.zenithEllipsePoint(
+                from,to,orbitBasis,orbitRadius,(p.seed>>>4)&15,q);
+    }
+
+    private void orbitTrail() {
+        int color = ChordZenithSwordPool.color((p.seed>>>8)&255,CHORUS[(p.seed&15)%5]);
+        Vec3 head = orbit(t), last = head;
+        int n = compact ? 8 : 18;
+        for (int i=1;i<=n;i++) {
+            double u = (double)i/n;
+            Vec3 next = orbit(max(0,t-.24*u));
+            ribbon(last,next,.18*(1-u+1.0/n),.18*(1-u),mix(color,CHORUS[(p.seed&15)%5],u),.6*(1-u),.51*(1-u));
+            line(last,next,.022,WHITE,.86*(1-u));
+            last = next;
+        }
+        if (!itemRendered) {
+            Vec3 dir = orbit(t+.003).subtract(orbit(t-.003)).normalize();
+            Vec3 hilt = head.subtract(dir.scale(.35*s)), tip = head.add(dir.scale(.68*s));
+            ribbon(hilt,tip,.136,0,color,.93,.73);
+            line(hilt,tip,.033,WHITE,.96);
+            Vec3 guard = perpendicular(dir).scale(.23*s);
+            line(hilt.add(guard),hilt.subtract(guard),.043,color,1);
+        }
+    }
+
 }

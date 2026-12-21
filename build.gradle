@@ -45,6 +45,11 @@ repositories {
 
 dependencies {
     minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
+    // Offline-friendly test wiring: reuse the JUnit 4 jar bundled with the Gradle distribution.
+    testImplementation files(
+            "${gradle.gradleHomeDir}/lib/junit-4.13.2.jar",
+            "${gradle.gradleHomeDir}/lib/hamcrest-core-1.3.jar"
+    )
 }
 
 tasks.named('processResources', ProcessResources).configure {
@@ -79,4 +84,11 @@ tasks.named('jar', Jar).configure {
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
     options.release = 17
+}
+
+// Some ForgeGradle transitive runtime artifacts are absent in this offline workspace
+// (e.g. mergetool -> srgutils). Unit tests only need main/test classes plus the
+// compile-time Forge classes, so keep the offline test classpath minimal.
+tasks.named('test', Test).configure {
+    classpath = sourceSets.test.output + sourceSets.main.output + configurations.testCompileClasspath
 }

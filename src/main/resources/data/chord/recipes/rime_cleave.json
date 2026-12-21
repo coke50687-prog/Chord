@@ -1,0 +1,23 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " I ",
+    "FPF",
+    " I "
+  ],
+  "key": {
+    "I": {
+      "item": "minecraft:packed_ice"
+    },
+    "F": {
+      "item": "chord:frost_cluster"
+    },
+    "P": {
+      "item": "minecraft:iron_sword"
+    }
+  },
+  "result": {
+    "item": "chord:rime_cleave",
+    "count": 1
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " V ",
+    "TCT",
+    " O "
+  ],
+  "key": {
+    "V": {
+      "item": "minecraft:vine"
+    },
+    "T": {
+      "item": "minecraft:twisting_vines"
+    },
+    "C": {
+      "item": "minecraft:crying_obsidian"
+    },
+    "O": {
+      "item": "minecraft:obsidian"
+    }
+  },
+  "result": {
+    "item": "chord:abyssal_tendril",
+    "count": 1
+  }
+}

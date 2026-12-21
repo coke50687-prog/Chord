@@ -1,0 +1,26 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " M ",
+    "PBP",
+    " O "
+  ],
+  "key": {
+    "M": {
+      "item": "minecraft:magma_cream"
+    },
+    "P": {
+      "item": "chord:grave_pact"
+    },
+    "B": {
+      "item": "minecraft:carved_pumpkin"
+    },
+    "O": {
+      "item": "minecraft:obsidian"
+    }
+  },
+  "result": {
+    "item": "chord:horseman_blade",
+    "count": 1
+  }
+}

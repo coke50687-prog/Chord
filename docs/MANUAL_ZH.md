@@ -144,3 +144,43 @@
 - **Boss 免控实体标签**：`#chord:seal_immune`（默认含末影龙、凋灵、监守者、远古守卫者），整合包作者可往里追加自定义 Boss 豁免镇魔灵符定身。
 - **指令扩容**：执行 `/chord slots <1~12>`（或 Curios 原生 `/curios set chord <玩家> <数量>`），非常适合挂入主线任务作为里程碑奖励！
 - **数据包改默认格数**：覆盖 `data/chord/curios/slots/chord.json` 的 `"size"` 字段即可。
+
+---
+
+## v1.0.0 里程碑新增特性
+
+- **64 件饰品（7 大系）+ 1 件主手专属机制道具**：在原有六系基础上新增 **深渊系（Abyssal）**、阶梯 `#blade` 终极剑线（含 **大地翠刃**、**无头骑士刃**、**星铃节庆剑**、**狂星陨怒**、**虹光猫刃**、**天顶剑** 等）、以及三大高阶伴生饰品（**大师悠悠球手套**、**月弧折镜**、**虹光织带**）与不占饰品槽的主手道具 **共鸣星链锤（`chord:star_chain_flail`）**。
+- **3D 准星策略 & 三态空间锚点**：远程剑气全面支持全 3D 仰俯角瞄准（`FULL_3D`），近战挥砍支持 ±50° 随视角倾角（`PITCH_CLAMPED`）；连携派发遵循三态 `ChainAnchor`（活体/弹道起点 → 瞬时落点 → 单点目标自身）。
+- **代理召唤（Proxy Summon）与主手连枷**：
+  - **虹光织带** 戴在首位时常驻出战并托管发链；玩家平 A 或用 **共鸣星链锤** 命中任意目标会在其碰撞箱正中心挂一枚置顶炫彩棱晶，指挥彩带优先冲撞集火并增伤 +20%；戴在后位时化作优雅的淡入→穿刺→阻尼滑行淡出掠袭。
+  - **共鸣星链锤** 右键甩出、再右键收回，具备 12 格真实绳索物理（落地滚动、拖拽爬坡、坑洞悬空摆荡与“弦振”张力亮波），滞留期间以锤头为起点持续向外派发整条《弦》链条。
+- **10 份原创水密低面数 3D 特效模型**：涵盖毁灭刃、熔岩火山口、无头骑士南瓜、圣诞星、彩球、悠悠球、月弧折镜、星链锤头、时之沙漏与绯红八瓣莲刃，零 Mixin、零光影依赖。
+
+---
+
+## 冥契（Grave Pact）自定义模组生物与黑白名单数据包教程
+
+默认情况下，**冥契（`chord:grave_pact`）** 仅复生安全的原版亡灵/常见敌对生物。若你的整合包希望让冥契也能复生其他模组的新生物，或精细控制允许/禁止复生的生物清单，只需两步：
+
+### 1. 开启模组生物复生开关
+打开 `config/chord-common.toml`，找到并修改：
+```toml
+gravePactAllowModMobs = true
+```
+
+### 2. 通过数据包配置黑白名单 Tag
+在你的数据包中创建以下实体类型标签文件：
+- **强制允许白名单**：`data/chord/tags/entity_types/revenant_whitelist.json`
+- **强制禁止黑名单**（优先级高于白名单与 `gravePactAllowModMobs`）：`data/chord/tags/entity_types/revenant_blacklist.json`
+
+示例（`revenant_whitelist.json`）：
+```json
+{
+  "replace": false,
+  "values": [
+    { "id": "twilightforest:skeleton_druid", "required": false },
+    { "id": "cataclysm:draugr", "required": false }
+  ]
+}
+```
+> 建议给跨模组实体加上 `"required": false`，避免未安装对应模组时数据包加载报错；BOSS 或带有 `#chord:seal_immune` 的实体默认受保护，也可在 `revenant_blacklist.json` 中手动屏蔽任意生物。
