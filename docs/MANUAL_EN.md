@@ -114,6 +114,14 @@ On first launch, Forge generates two native TOML files in `.minecraft/config/`:
   - **Star Chain Flail** right-clicks to cast/recall with 12-block unilateral rope physics (ground collision, drag step-up, pit-hanging pendulum swing, and taut tension waves), pulsing your entire Chord chain from the spinning flail head.
 - **10 Original Watertight Low-Poly `.obj` FX Meshes**: Zero Mixin, zero shader dependency.
 
+## What's New in v1.0.1 — Survival Acquisition Overhaul
+
+- **Modded Exploration Chest Support (`includeModdedChests = true`)**: Automatically injects all 64 relics, the **Star Chain Flail**, and the **Overdrive Key** into vanilla and modded `*:chests/*` loot tables (e.g., YUNG's, When Dungeons Arise, Twilight Forest, Cataclysm), while excluding starter/bonus/village chests. Set `includeModdedChests = false` to restrict injection to the 10 core vanilla exploration chests.
+- **Player-Slain Mob & Boss Drops (`enableMobDrops = true`)**:
+  - **Hostile Mobs (`Enemy`)**: `0.8%` base chance (`+0.3%` per Looting level) on direct player kills (passive mob grinders and Grave Pact revenants excluded).
+  - **Bosses (`#forge:bosses` + Ender Dragon, Wither, Warden, Elder Guardian)**: `75%` base chance (`+5%` per Looting level) on direct player kills.
+  - All rates and toggles live under `[loot]` in `config/chord-common.toml`.
+
 ---
 
 ## Grave Pact Modded Mob & Whitelist / Blacklist Datapack Guide

@@ -168,6 +168,22 @@ public final class ChordConfig {
         return getDouble(COMMON.chestLootChance, 0.18D);
     }
 
+    public static boolean includeModdedChests() {
+        return getBoolean(COMMON.includeModdedChests, true);
+    }
+
+    public static boolean enableMobDrops() {
+        return getBoolean(COMMON.enableMobDrops, true);
+    }
+
+    public static double mobDropChance() {
+        return getDouble(COMMON.mobDropChance, 0.008D);
+    }
+
+    public static double bossDropChance() {
+        return getDouble(COMMON.bossDropChance, 0.75D);
+    }
+
     // ---------------------------------------------------------------------
     // [relics.enabled]
     // ---------------------------------------------------------------------
@@ -1912,6 +1928,10 @@ public final class ChordConfig {
 
         final ForgeConfigSpec.BooleanValue enableChestLoot;
         final ForgeConfigSpec.DoubleValue chestLootChance;
+        final ForgeConfigSpec.BooleanValue includeModdedChests;
+        final ForgeConfigSpec.BooleanValue enableMobDrops;
+        final ForgeConfigSpec.DoubleValue mobDropChance;
+        final ForgeConfigSpec.DoubleValue bossDropChance;
 
         final Map<ChordRelicType, ForgeConfigSpec.BooleanValue> relicEnabled =
                 new EnumMap<>(ChordRelicType.class);
@@ -2426,13 +2446,25 @@ public final class ChordConfig {
                     .defineInRange("durationTicks", 100, 20, 600);
             builder.pop();
 
-            builder.comment("Chest loot injection settings for modpack authors.").push("loot");
+            builder.comment("Chest & mob loot acquisition settings for modpack authors.").push("loot");
             enableChestLoot = builder
-                    .comment("Enable Chord relic injection into vanilla exploration chest loot tables.")
+                    .comment("Enable Chord relic injection into exploration chest loot tables.")
                     .define("enableChestLoot", true);
             chestLootChance = builder
                     .comment("Per-chest chance for the Chord relic loot pool to roll.")
                     .defineInRange("chestLootChance", 0.18D, 0.01D, 1.0D);
+            includeModdedChests = builder
+                    .comment("When true, automatically injects into all vanilla and modded loot tables whose path contains 'chests/' (excluding village/starter/bonus chests). When false, restricts injection to the 10 core vanilla exploration chests.")
+                    .define("includeModdedChests", true);
+            enableMobDrops = builder
+                    .comment("Allow hostile mobs and bosses slain directly by a player to drop a random Chord relic.")
+                    .define("enableMobDrops", true);
+            mobDropChance = builder
+                    .comment("Base drop chance for hostile mobs slain by a player (0.008 = 0.8%, +0.3% per Looting level).")
+                    .defineInRange("mobDropChance", 0.008D, 0.0D, 1.0D);
+            bossDropChance = builder
+                    .comment("Base drop chance for bosses (#forge:bosses, Ender Dragon, Wither, Warden, Elder Guardian) slain by a player (0.75 = 75%, +5% per Looting level).")
+                    .defineInRange("bossDropChance", 0.75D, 0.0D, 1.0D);
             builder.pop();
 
             builder.comment("Relic-related settings.").push("relics");

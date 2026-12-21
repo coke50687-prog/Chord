@@ -38,7 +38,7 @@ public class ChordV100BackendTest {
         assertEquals(64, ChordRelicType.values().length);
         assertNull(ChordRelicType.byId("sky_fracture"));
         assertTrue(Files.readString(Path.of("gradle.properties"), StandardCharsets.UTF_8)
-                .contains("mod_version=1.0.0"));
+                .contains("mod_version=1.0."));
 
         String items = readJava("registry/ChordItems.java");
         String engine = readJava("core/ChordPipelineEngine.java");

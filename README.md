@@ -40,7 +40,7 @@ Instead of bloated stat sticks, every relic holds **one single intuitive visual 
 - **3D Aim Policy, Spatial Launch Anchors & Custom Low-Poly 3D Meshes (`v0.9.0–v1.0.0`)**: Unified `FULL_3D` / `PITCH_CLAMPED` / `GROUND_HORIZONTAL` aim basis, three-state `ChainAnchor` (`EMITTER_PATH` / `IMPACT_POINT` / `TARGET_SELF`), `10` original watertight low-poly `.obj` FX meshes, and lightweight persistent companion snapshots (`S2CChordCompanionSnapshotPacket`, protocol `2.6.0`).
 - **High-Load Silhouette-Preserving LOD (`v0.5.0`)**: Automatically trims secondary sparks and trail segments when active FX approach the client budget while preserving every attack silhouette and landing telegraph.
 - **Unified Pull Arbitration (`v0.5.0`)**: Singularity radial wells and Aurora Vortex tangential ribbons arbitrate per entity per tick (Singularity priority, velocity-capped, boss/`#chord:seal_immune` safe).
-- **Modpack-Ready Ecosystem**: Domain item tags (`#chord:relics`, `#chord:domain/*`), boss immunity tag (`#chord:seal_immune`), domain-sorted creative tab, `/chord give <domain>`, and toggleable vanilla exploration chest loot (`[loot]`).
+- **Modpack-Ready Ecosystem**: Domain item tags (`#chord:relics`, `#chord:domain/*`), boss immunity tag (`#chord:seal_immune`), domain-sorted creative tab, `/chord give <domain>`, and toggleable exploration & modded chest loot + player-slain mob/boss drops (`[loot]`).
 - **Unlockable Full-Chord Overdrive**: Right-click the one-time **Full-Chord Key** (`chord:overdrive_key`) to permanently unlock a minimal 4-string HUD (hidden whenever no Chord relic is equipped). Four active attack triggers unleash 5 seconds of rapid-fire overdrive with doubled branch budget and octave-shifted chimes.
 - **100% Configurable for Modpacks**: Native Forge `config/chord-common.toml` and `config/chord-client.toml` expose cooldowns, budgets, multipliers, per-relic toggles, singularity pull caps, FX caps, and HUD offsets.
 
@@ -49,8 +49,8 @@ Instead of bloated stat sticks, every relic holds **one single intuitive visual 
 ## Installation & Quick Start / 安装与速通
 
 1. Install **Minecraft 1.20.1**, **Forge 47.3.0+**, and **Curios API (5.x)**.
-2. Drop `chord-1.0.0.jar` into your `mods/` folder.
-3. In-game quick try (or craft all items in survival / loot them from vanilla exploration chests):
+2. Drop `chord-1.0.1.jar` into your `mods/` folder.
+3. In-game quick try (or craft all items in survival / loot them from vanilla & modded exploration chests / slay hostile mobs & `#forge:bosses` bosses):
    - `/chord give` — Grants all 64 relics + 1 Full-Chord Key (`/chord give abyssal`, `/chord give xia`, or `/chord give radiant` grants one specific domain).
    - `/chord slots 6` — Adjusts your Chord slot count (`1–12`).
    - `/chord test` — Previews your equipped chain 5 blocks ahead.
